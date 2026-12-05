@@ -1,0 +1,64 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 05f47602bd88e8c48b8ce29a010ae50e, type: 3}
+  m_Name: 3818
+  m_EditorClassIdentifier: Assembly-CSharp::BrickPartData
+  partId: 3818
+  description: Minifig Arm Right
+  category: Minifig
+  mesh: {fileID: 4300000, guid: 8efce344f3e571d7fb5e9c0623a37d89, type: 2}
+  submeshColors: 10000000i
+  studs: []
+  antiStuds:
+  - {x: -0.00061303994, y: -0.0089744, z: -0.0013872}
+  connectors:
+  - kind: 0
+    male: 1
+    position: {x: 0, y: -0, z: 0}
+    axis: {x: 1, y: -0, z: 0}
+    reference: {x: 0, y: -1, z: 0}
+    length: 0.0028
+    center: 0
+    slide: 0
+    openEnded: 0
+    profile: R5
+    group: 
+    sections: R5:2 L6:5
+  - kind: 0
+    male: 1
+    position: {x: 0.0004, y: -0, z: 0}
+    axis: {x: -1, y: -0, z: 0}
+    reference: {x: 0, y: 1, z: 0}
+    length: 0.0008
+    center: 1
+    slide: 0
+    openEnded: 0
+    profile: R5
+    group: 
+    sections: R5:2
+  - kind: 0
+    male: 0
+    position: {x: -0.0019999999, y: -0.0075535597, z: -0.00395356}
+    axis: {x: 0, y: 0.7071068, z: 0.7071068}
+    reference: {x: 1, y: -0, z: 0}
+    length: 0.0059999996
+    center: 0
+    slide: 0
+    openEnded: 0
+    profile: R2.5
+    group: 
+    sections: R2.5:15
+  components: []
+  details: []
+  bodyBounds:
+    m_Center: {x: -0.00061304006, y: -0.0031872, z: -0.0013871999}
+    m_Extent: {x: 0.00341304, y: 0.0057872003, z: 0.0039872}

@@ -3,19 +3,29 @@ using Oculus.Interaction;
 using Oculus.Interaction.Surfaces;
 using TMPro;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 /// <summary>Shared look for menus. Sandbox sets the material at startup.</summary>
 public static class MenuStyle
 {
     public static Material Material;
 
-    public static readonly Color Panel = new Color(0.12f, 0.13f, 0.15f);
-    public static readonly Color Button = new Color(0.25f, 0.27f, 0.31f);
-    public static readonly Color ButtonHover = new Color(0.36f, 0.40f, 0.46f);
-    public static readonly Color ButtonActive = new Color(0.18f, 0.45f, 0.85f);
+    public static readonly Color Panel = new Color(0.118f, 0.133f, 0.169f);
+    public static readonly Color PanelSecondary = new Color(0.094f, 0.106f, 0.133f);
+    public static readonly Color Button = new Color(0.165f, 0.184f, 0.227f);
+    public static readonly Color ButtonHover = new Color(0.204f, 0.267f, 0.337f);
+    public static readonly Color ButtonActive = new Color(0.137f, 0.361f, 0.463f);
     public static readonly Color Close = new Color(0.55f, 0.16f, 0.16f);
-    public static readonly Color Handle = new Color(0.55f, 0.57f, 0.60f);
-    public static readonly Color Text = Color.white;
+    public static readonly Color Handle = new Color(0.34f, 0.37f, 0.44f);
+    public static readonly Color Text = new Color(0.933f, 0.945f, 0.969f);
+    public static readonly Color Muted = new Color(0.62f, 0.655f, 0.714f);
+    public static readonly Color Accent = new Color(0.314f, 0.824f, 1f);
+    public static readonly Color Warning = new Color(1f, 0.745f, 0.353f);
+    public static readonly Color Success = new Color(0.471f, 0.882f, 0.627f);
+    public static readonly Color Border = new Color(0.243f, 0.275f, 0.337f);
+
+    // A darker plate behind a part name so wrapped text stays readable over passthrough and the panel.
+    public static readonly Color LabelBacking = new Color(0.047f, 0.055f, 0.071f);
 
     static readonly int BaseColorId = Shader.PropertyToID("_BaseColor");
 
@@ -36,7 +46,8 @@ public static class MenuStyle
     const float TextScale = 0.83f;
 
     public static TextMeshPro CreateText(Transform parent, string text, Vector3 localPosition, Vector2 size,
-                                         TextAlignmentOptions alignment = TextAlignmentOptions.Center)
+                                         TextAlignmentOptions alignment = TextAlignmentOptions.Center,
+                                         int maxLines = 1)
     {
         // Created on its own first so TextMesh Pro finishes its own setup (which applies its defaults)
         // before ours; otherwise, under a switched-off parent, its defaults would overwrite these settings later.
@@ -46,19 +57,31 @@ public static class MenuStyle
         label.text = text;
         label.color = Text;
         label.alignment = alignment;
-        label.textWrappingMode = TextWrappingModes.NoWrap;
+        label.textWrappingMode = maxLines > 1 ? TextWrappingModes.Normal : TextWrappingModes.NoWrap;
         label.enableAutoSizing = true;
         label.fontSizeMin = 0.01f;
         label.fontSizeMax = 0.4f * TextScale;
+        if (maxLines > 1)
+        {
+            label.maxVisibleLines = maxLines;
+            label.overflowMode = TextOverflowModes.Ellipsis;
+        }
 
         // One line of text: the size that fills the box's height, shrinking a little at most for long text.
         // Past that it's cut off with "…" (pointing at a button scrolls the rest into view: MarqueeText)
-        // instead of shrinking to unreadable. Text set up with several lines, or none yet, still fits itself.
-        if (!string.IsNullOrEmpty(text) && text.IndexOf('\n') < 0)
+        // instead of shrinking to unreadable. Multi-line part labels use one fixed size so their auto-size
+        // pass cannot flicker; wrapping handles the width.
+        label.enableAutoSizing = false;
+        label.fontSize = 1f;
+        float lineHeight = label.GetPreferredValues("Ag").y; // at font size 1
+        if (maxLines > 1)
         {
-            label.enableAutoSizing = false;
-            label.fontSize = 1f;
-            float lineHeight = label.GetPreferredValues("Ag").y; // at font size 1
+            if (lineHeight > 0f)
+                label.fontSize = size.y / maxLines / lineHeight * TextScale;
+            label.overflowMode = TextOverflowModes.Ellipsis;
+        }
+        else if (!string.IsNullOrEmpty(text) && text.IndexOf('\n') < 0)
+        {
             label.enableAutoSizing = true;
             if (lineHeight > 0f)
             {
@@ -68,9 +91,26 @@ public static class MenuStyle
                 label.overflowMode = TextOverflowModes.Ellipsis;
             }
         }
+        else
+        {
+            label.enableAutoSizing = true;
+        }
 
         go.transform.SetParent(parent, false);
         go.transform.localPosition = localPosition;
+        return label;
+    }
+
+    /// <summary>
+    /// A part name under a preview: two wrapped lines on a dark backing, scrolling to the full name when
+    /// pointed at. The backing keeps the text readable even when a large piece is close behind it.
+    /// </summary>
+    public static TextMeshPro CreatePartLabel(Transform parent, string text, Vector3 center, Vector2 size)
+    {
+        CreateRoundedSlab(parent, "Label Backing", center + new Vector3(0f, 0f, 0.0015f),
+                          size, 0.001f, 0.003f, LabelBacking);
+        TextMeshPro label = CreateText(parent, text, center, size, TextAlignmentOptions.Center, 2);
+        MarqueeText.AddTo(label);
         return label;
     }
 
@@ -102,8 +142,103 @@ public static class MenuStyle
         go.AddComponent<MeshFilter>().sharedMesh = MeshBuilder.Box(size);
         var renderer = go.AddComponent<MeshRenderer>();
         renderer.sharedMaterial = Material;
+        renderer.receiveShadows = false;
+        renderer.shadowCastingMode = ShadowCastingMode.Off;
         Tint(renderer, color);
         return renderer;
+    }
+
+    /// <summary>A flat 1–2 mm rounded slab, used for panels and buttons.</summary>
+    public static MeshRenderer CreateRoundedSlab(Transform parent, string name, Vector3 localPosition,
+                                                  Vector2 size, float depth, float radius, Color color)
+    {
+        var go = new GameObject(name);
+        go.transform.SetParent(parent, false);
+        go.transform.localPosition = localPosition;
+        go.AddComponent<MeshFilter>().sharedMesh = MeshBuilder.RoundedSlab(size.x, size.y, depth, radius);
+        var renderer = go.AddComponent<MeshRenderer>();
+        renderer.sharedMaterial = Material;
+        renderer.receiveShadows = false;
+        renderer.shadowCastingMode = ShadowCastingMode.Off;
+        Tint(renderer, color);
+        return renderer;
+    }
+}
+
+/// <summary>
+/// A clickable text heading, used for the Type/Color filter titles. It has no slab or border;
+/// selecting it still toggles the filter, with the accent colour showing whether it is on.
+/// </summary>
+public class MenuTextButton : MonoBehaviour
+{
+    public event Action Clicked;
+    public TextMeshPro Label { get; private set; }
+    public bool Selected { get; private set; }
+    public Color NormalColor = MenuStyle.Muted;
+    public Color SelectedColor = MenuStyle.Accent;
+
+    Pointable _pointable;
+    bool _hovered;
+
+    public static MenuTextButton Create(Transform parent, string text, Vector3 localPosition, Vector2 size,
+                                       Vector2? labelSize = null)
+    {
+        var go = new GameObject("Heading " + text);
+        go.SetActive(false);
+        go.transform.SetParent(parent, false);
+        go.transform.localPosition = localPosition;
+
+        var collider = go.AddComponent<BoxCollider>();
+        collider.size = new Vector3(size.x, size.y, 0.003f);
+        collider.isTrigger = true;
+        Pointable pointable = Pointable.Add(go, collider);
+
+        var button = go.AddComponent<MenuTextButton>();
+        button._pointable = pointable;
+        button.Label = MenuStyle.CreateText(go.transform, text, new Vector3(0f, 0f, -0.0008f),
+                                            labelSize ?? size);
+        pointable.Pointed += button.OnPointed;
+
+        go.SetActive(true);
+        button.Refresh();
+        return button;
+    }
+
+    public void SetSelected(bool selected)
+    {
+        Selected = selected;
+        Refresh();
+    }
+
+    void OnPointed(PointerEvent evt)
+    {
+        if (evt.Type == PointerEventType.Hover)
+        {
+            _hovered = true;
+            Refresh();
+        }
+        else if (evt.Type == PointerEventType.Unhover)
+        {
+            _hovered = false;
+            Refresh();
+        }
+        else if (evt.Type == PointerEventType.Select)
+        {
+            Clicked?.Invoke();
+        }
+    }
+
+    void Refresh()
+    {
+        if (Label == null)
+            return;
+        Label.color = _hovered ? MenuStyle.Text : Selected ? SelectedColor : NormalColor;
+    }
+
+    void OnDestroy()
+    {
+        if (_pointable != null)
+            _pointable.Pointed -= OnPointed;
     }
 }
 
@@ -111,9 +246,11 @@ public static class MenuStyle
 /// A 3D button you point at with the controller laser (or hand ray) and click with the trigger (or pinch).
 /// Menus face the player along their +Z axis, so buttons stick out toward -Z.
 /// </summary>
-public class MenuButton : MonoBehaviour
+public class MenuButton : MonoBehaviour, IMenuButtonView
 {
-    public const float Depth = 0.008f;
+    public const float Depth = 0.0015f;
+    public const float ColliderDepth = 0.004f;
+    public const float CornerRadius = 0.004f;
 
     public event Action Clicked;
 
@@ -126,7 +263,7 @@ public class MenuButton : MonoBehaviour
     bool _hovered;
     bool _active;
 
-    public TextMeshPro Label { get; private set; }
+    public TMP_Text Label { get; private set; }
 
     public static MenuButton Create(Transform parent, string name, Vector3 localPosition, Vector2 size, Color color, string label)
     {
@@ -135,13 +272,14 @@ public class MenuButton : MonoBehaviour
         go.transform.SetParent(parent, false);
         go.transform.localPosition = localPosition + new Vector3(0f, 0f, -Depth * 0.5f);
 
-        var boxSize = new Vector3(size.x, size.y, Depth);
-        go.AddComponent<MeshFilter>().sharedMesh = MeshBuilder.Box(boxSize);
-        var renderer = go.AddComponent<MeshRenderer>();
-        renderer.sharedMaterial = MenuStyle.Material;
+        MenuStyle.CreateRoundedSlab(go.transform, "Border", new Vector3(0f, 0f, 0.0008f),
+                                    size + new Vector2(0.0015f, 0.0015f), 0.0012f,
+                                    CornerRadius + 0.0007f, MenuStyle.Border);
+        MeshRenderer renderer = MenuStyle.CreateRoundedSlab(go.transform, "Face", Vector3.zero,
+                                                            size, Depth, CornerRadius, color);
 
         var collider = go.AddComponent<BoxCollider>();
-        collider.size = boxSize;
+        collider.size = new Vector3(size.x, size.y, ColliderDepth);
         collider.isTrigger = true; // only for pointing at; shouldn't block bricks
 
         // Interaction SDK pieces must be wired up before the object is switched on.
@@ -232,6 +370,7 @@ public class MenuButton : MonoBehaviour
 public class MenuPanel : MonoBehaviour
 {
     const float TitleHeight = 0.03f;
+    const float TitleSideMargin = 0.03f;
     const float HandleGap = 0.015f;
 
     public event Action Closed;
@@ -241,9 +380,37 @@ public class MenuPanel : MonoBehaviour
 
     public Vector2 Size { get; private set; }
 
+    /// <summary>Optional UI Set backplate and Canvas content for prefab controls.</summary>
+    public HorizonPanelOverlay Horizon { get; private set; }
+
+    public void AttachHorizonBackplate()
+    {
+        if (Horizon == null)
+        {
+            Horizon = HorizonPanelOverlay.Attach(this);
+            if (Horizon != null)
+            {
+                Horizon.SetTitle(_title.text);
+                _title.color = new Color(1f, 1f, 1f, 0f);
+
+                // Use the same UI Set prefab close button as the Instruction Book.
+                if (_closeButton != null)
+                    _closeButton.gameObject.SetActive(false);
+                _horizonClose = HorizonButton.Create(Horizon.Canvas.transform, Horizon, HorizonButtonStyle.Destructive,
+                    "Close", new Vector3(Size.x * 0.5f - 0.018f, Size.y * 0.5f - 0.018f, 0f),
+                    new Vector2(0.022f, 0.022f), "X");
+                if (_horizonClose != null)
+                    _horizonClose.Clicked += Close;
+            }
+        }
+    }
+
     MeshFilter _background;
+    MeshFilter _border;
+    BoxCollider _surfaceCollider;
     TextMeshPro _title;
     MenuButton _closeButton;
+    HorizonButton _horizonClose;
     Transform _handle;
     Vector3 _handleOffset;
 
@@ -252,10 +419,16 @@ public class MenuPanel : MonoBehaviour
         var go = new GameObject(name);
         var panel = go.AddComponent<MenuPanel>();
 
-        MeshRenderer background = MenuStyle.CreateBox(go.transform, "Background", new Vector3(0f, 0f, 0.0025f),
-                                                      new Vector3(size.x, size.y, 0.005f), MenuStyle.Panel);
+        MeshRenderer border = MenuStyle.CreateRoundedSlab(go.transform, "Border", new Vector3(0f, 0f, 0.0018f),
+                                                          size + new Vector2(0.006f, 0.006f), 0.0012f, 0.008f,
+                                                          MenuStyle.Border);
+        panel._border = border.GetComponent<MeshFilter>();
+        MeshRenderer background = MenuStyle.CreateRoundedSlab(go.transform, "Background", new Vector3(0f, 0f, 0.001f),
+                                                              size, 0.0015f, 0.006f, MenuStyle.Panel);
         panel._background = background.GetComponent<MeshFilter>();
-        panel._title = MenuStyle.CreateText(go.transform, title, Vector3.zero, new Vector2(size.x - 0.06f, TitleHeight * 0.7f));
+        panel._surfaceCollider = MenuPanelSurface.AddTo(background.gameObject, size.x, size.y, 0.004f);
+        panel._title = MenuStyle.CreateText(go.transform, title, Vector3.zero,
+                                            new Vector2(size.x - TitleSideMargin * 2f, TitleHeight * 0.7f));
         panel._closeButton = MenuButton.Create(go.transform, "Close", Vector3.zero, new Vector2(0.022f, 0.022f), MenuStyle.Close, "X");
         panel._closeButton.Clicked += panel.Close;
 
@@ -270,23 +443,74 @@ public class MenuPanel : MonoBehaviour
     /// <summary>Space below the title bar where content can go, as (top Y, height).</summary>
     public float ContentTop => Size.y * 0.5f - TitleHeight - 0.005f;
 
-    public void SetTitle(string title) => _title.text = title;
+    /// <summary>The title row's centre height, in panel-local coordinates.</summary>
+    public float TitleRowY => Size.y * 0.5f - TitleHeight * 0.5f - 0.003f;
+
+    public void SetTitle(string title)
+    {
+        _title.text = title;
+        if (Horizon != null)
+        {
+            Horizon.SetTitle(title);
+            _title.color = new Color(1f, 1f, 1f, 0f);
+        }
+    }
+
+    public void SetSubtitle(string subtitle)
+    {
+        if (Horizon != null)
+            Horizon.SetSubtitle(subtitle);
+    }
+
+    /// <summary>
+    /// Keeps the title centred but narrows it enough to reserve room on its right for a button.
+    /// Returns the panel-local x where the visible text ends, so the button can sit just after it.
+    /// </summary>
+    public float LayoutTitleCentered(float rightReserve)
+    {
+        float width = Mathf.Max(0.03f,
+            Mathf.Min(Size.x - TitleSideMargin * 2f, Size.x - rightReserve * 2f));
+        RectTransform rect = _title.rectTransform;
+        rect.sizeDelta = new Vector2(width, TitleHeight * 0.7f);
+        rect.localPosition = new Vector3(0f, rect.localPosition.y, rect.localPosition.z);
+        _title.alignment = TextAlignmentOptions.Center;
+        _title.ForceMeshUpdate();
+        return Mathf.Min(_title.preferredWidth, width) * 0.5f;
+    }
 
     public void SetSize(Vector2 size)
     {
         Size = size;
-        _background.sharedMesh = MeshBuilder.Box(new Vector3(size.x, size.y, 0.005f));
-        _title.rectTransform.sizeDelta = new Vector2(size.x - 0.06f, TitleHeight * 0.7f);
-        _title.transform.localPosition = new Vector3(0f, size.y * 0.5f - TitleHeight * 0.5f - 0.003f, -0.001f);
+        _background.sharedMesh = MeshBuilder.RoundedSlab(size.x, size.y, 0.0015f, 0.006f);
+        if (_border != null)
+            _border.sharedMesh = MeshBuilder.RoundedSlab(size.x + 0.006f, size.y + 0.006f, 0.0012f, 0.008f);
+        if (_surfaceCollider != null)
+            _surfaceCollider.size = new Vector3(size.x, size.y, 0.004f);
+        _title.rectTransform.sizeDelta = new Vector2(size.x - TitleSideMargin * 2f, TitleHeight * 0.7f);
+        _title.transform.localPosition = new Vector3(0f, TitleRowY, -0.001f);
         _closeButton.transform.localPosition = new Vector3(size.x * 0.5f - 0.018f, size.y * 0.5f - 0.018f, -MenuButton.Depth * 0.5f);
+        if (_horizonClose != null && _horizonClose.transform is RectTransform closeRect)
+            closeRect.anchoredPosition = HorizonPanelOverlay.ToUnits(
+                new Vector2(size.x * 0.5f - 0.018f, size.y * 0.5f - 0.018f));
         _handleOffset = new Vector3(0f, -size.y * 0.5f - HandleGap, 0f);
         PlaceHandle();
+        if (Horizon != null)
+            Horizon.Resize(size);
     }
 
     public void ClearContent()
     {
         foreach (Transform child in Content)
             Destroy(child.gameObject);
+
+        if (Horizon != null)
+        {
+            foreach (Transform child in Horizon.Content)
+            {
+                child.gameObject.SetActive(false);
+                Destroy(child.gameObject);
+            }
+        }
     }
 
     /// <summary>Opens the panel at the given pose.</summary>
@@ -354,10 +578,20 @@ public class MarqueeText : MonoBehaviour
     int _offset;
     float _next;
     bool _scrolling;
+    TextWrappingModes _wrapping;
+    int _maxVisibleLines;
 
     RayInteractable _ray;
 
-    void Awake() => _label = GetComponent<TextMeshPro>();
+    void Awake()
+    {
+        _label = GetComponent<TextMeshPro>();
+        if (_label != null)
+        {
+            _wrapping = _label.textWrappingMode;
+            _maxVisibleLines = _label.maxVisibleLines;
+        }
+    }
 
     /// <summary>
     /// Makes a plain text (not a button) scroll while the laser points at it: gives it an invisible
@@ -401,6 +635,9 @@ public class MarqueeText : MonoBehaviour
             return;
         if (pointed && !_scrolling)
         {
+            // Check the name as it normally appears (wrapped to two lines, if it is a part label).
+            _label.textWrappingMode = _wrapping;
+            _label.maxVisibleLines = _maxVisibleLines;
             _label.ForceMeshUpdate();
             if (!IsCutOff())
                 return; // all of it shows already
@@ -408,6 +645,9 @@ public class MarqueeText : MonoBehaviour
             _plain = System.Text.RegularExpressions.Regex.Replace(_original, "<[^>]*>", "");
             _offset = 0;
             _scrolling = true;
+            // While scrolling, use one line: the "…" prefix walks through the full name.
+            _label.textWrappingMode = TextWrappingModes.NoWrap;
+            _label.maxVisibleLines = 1;
             _next = Time.unscaledTime + StartPause;
         }
         else if (!pointed)
@@ -464,8 +704,13 @@ public class MarqueeText : MonoBehaviour
     void Restore()
     {
         // Unless something else has changed the text meanwhile (e.g. "Click again to ..."): that stays.
-        if (_scrolling && _label != null && _label.text == _shown)
-            _label.text = _original;
+        if (_scrolling && _label != null)
+        {
+            if (_label.text == _shown)
+                _label.text = _original;
+            _label.textWrappingMode = _wrapping;
+            _label.maxVisibleLines = _maxVisibleLines;
+        }
         _scrolling = false;
     }
 

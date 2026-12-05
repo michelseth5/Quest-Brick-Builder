@@ -1,7 +1,12 @@
+using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
+using Oculus.Interaction;
+using Oculus.Interaction.HandGrab;
+using Oculus.Interaction.Input;
 using TMPro;
 using UnityEngine;
+using UnityEngine.EventSystems;
 
 /// <summary>
 /// Sandbox mode: free building with any part in any color.
@@ -15,7 +20,6 @@ public class Sandbox : MonoBehaviour
     static readonly string[] CategoryOrder = { "Brick", "Plate", "Tile", "Slope" };
     const string BaseplateCategory = "Baseplate";
     const int DefaultColorCode = 4;   // Red
-    const int BaseplateColorCode = 2; // Green
 
     [Tooltip("The brick prefab. Also used as the template for other grabbable things (trash can, menu handles).")]
     public Brick brickPrefab;
@@ -31,8 +35,14 @@ public class Sandbox : MonoBehaviour
 
     [Header("Menus")]
     [Tooltip("How far in front of you menus open, in meters.")]
-    public float menuDistance = 0.45f;
-    [Min(1)] public int partColumns = 4;
+    public float menuDistance = 0.75f;
+
+    // Horizon Home-style home frame: the re-centered tracking origin, not the live head.
+    // Captured at launch/recenter so panels stay in the same slots when you look around.
+    Vector3 _homeEye;
+    Quaternion _homeRotation = Quaternion.identity;
+    bool _homeReady;
+    bool _recenterHooked;
 
     int _colorIndex;
     MenuPanel _mainMenu;
@@ -45,33 +55,55 @@ public class Sandbox : MonoBehaviour
     TextMeshPro _colorIndicatorLabel;
     TextMeshPro _colorPanelName;
 
-    // Menu previews and the grid cell (panel-local center) each one sits in.
-    readonly Dictionary<Brick, (BrickPartData part, Vector3 cellCenter)> _previews =
-        new Dictionary<Brick, (BrickPartData, Vector3)>();
+    // Menu previews and their focus/ray slots.
+    readonly List<PartPreviewSlot> _partSlots = new List<PartPreviewSlot>();
+    readonly Dictionary<Brick, PartPreviewSlot> _partBrickSlots = new Dictionary<Brick, PartPreviewSlot>();
+    PartPreviewSlot _focusedPart;
     float _cellSize;
 
     readonly Dictionary<string, BrickPartData> _partsById =
         new Dictionary<string, BrickPartData>(System.StringComparer.OrdinalIgnoreCase);
     ModelMenu _modelMenu;
+    int _savedModelsPage;
+    ModelFile.Info _savedModelAction;
+    string _savedModelRenamePath;
+    TouchScreenKeyboard _savedModelKeyboard;
+    string _savedModelDeletePath;
+    float _savedModelDeleteUntil;
+    readonly List<Transform> _savedModelPreviews = new List<Transform>();
+    static readonly Dictionary<string, (System.DateTime written, Mesh mesh, Material[] materials)> SavedModelThumbnails =
+        new Dictionary<string, (System.DateTime, Mesh, Material[])>();
     SetDownloadMenu _downloadMenu;
+    TouchScreenKeyboard _saveNameKeyboard;
+    List<Brick> _saveNameBricks;
+    ModelFile.SetProgress _saveNameProgress;
     SnapEditor _snapEditor;
     SetBuilder _setBuilder;
     PartsBin _partsBin;
     InstructionBook _book;
     MenuPanel _startMenu;
+    bool _startupMenuPending;
 
     /// <summary>Opens the instruction book for a set (and its "Add PDF" option if it has none yet).</summary>
     public void OpenBook(SetData set) => _book.Open(set);
+
+    public MenuPanel StartPanel => _startMenu;
     GameObject _trashCan;
     GameObject _message;
 
     BrickColors.Entry CurrentColor => BrickColors.All[_colorIndex];
+
+    /// <summary>The color a free-build part is spawned in.</summary>
+    public int CurrentColorCode => CurrentColor.code;
 
     static Sandbox _instance;
 
     void Awake()
     {
         _instance = this;
+        // Keep the app alive through the brief VR focus handoff when the system Home
+        // placeholder is still up; otherwise the XR session can stop before we settle.
+        Application.runInBackground = true;
         _colorIndex = Mathf.Max(0, BrickColors.IndexOfCode(DefaultColorCode));
         Brick.PreviewTaken += OnPreviewTaken;
         Brick.AssemblyPlaced += OnAssemblyPlaced;
@@ -89,8 +121,29 @@ public class Sandbox : MonoBehaviour
 
     void OnDestroy()
     {
+        if (_recenterHooked && OVRManager.display != null)
+            OVRManager.display.RecenteredPose -= OnRecenteredPose;
         Brick.PreviewTaken -= OnPreviewTaken;
         Brick.AssemblyPlaced -= OnAssemblyPlaced;
+        CancelUnlockPreview();
+        if (_unlockPreviewMaterial != null)
+        {
+            if (Application.isPlaying)
+                Destroy(_unlockPreviewMaterial);
+            else
+                DestroyImmediate(_unlockPreviewMaterial);
+            _unlockPreviewMaterial = null;
+        }
+    }
+
+    void OnDisable()
+    {
+        CancelUnlockPreview();
+        SetCueBallGreen(false);
+        if (_leftCueBall != null)
+            Destroy(_leftCueBall.gameObject);
+        _leftCueBall = null;
+        _leftCueBallRenderer = null;
     }
 
     void Start()
@@ -112,12 +165,10 @@ public class Sandbox : MonoBehaviour
         }
 
         MenuStyle.Material = brickPrefab.GetComponent<MeshRenderer>().sharedMaterial;
-        BuildMainMenu();
-        BuildPartsPanel();
-        BuildColorPanel();
-        _mainMenu.Close();
-        _partsPanel.Close();
-        _colorPanel.Close();
+        MenuRay.Configure();
+        EnsureCanvasInput();
+        // The old free-build Parts/Color panels are retired; only the consolidated
+        // Start, Parts Bin, and Instruction Book remain.
 
         _modelMenu = gameObject.AddComponent<ModelMenu>();
         _modelMenu.Init(this);
@@ -143,16 +194,84 @@ public class Sandbox : MonoBehaviour
         _book.Init(this, bookPageMaterial != null ? bookPageMaterial : MenuStyle.Material);
 
         BuildStartMenu();
+        HookHomeFrame();
+        _startupMenuPending = true;
         StartCoroutine(OpenStartMenuWhenTracking());
+    }
+
+    void OnApplicationFocus(bool focused)
+    {
+        // If the system Home held focus through launch, make sure Start appears as
+        // soon as the player switches back instead of leaving an empty scene.
+        if (focused && _startupMenuPending && _startMenu != null && !_startMenu.IsOpen)
+            OpenStartMenu();
+    }
+
+    void HookHomeFrame()
+    {
+        if (OVRManager.display == null || _recenterHooked)
+            return;
+        OVRManager.display.RecenteredPose += OnRecenteredPose;
+        _recenterHooked = true;
+    }
+
+    void OnRecenteredPose() => StartCoroutine(CaptureHomeFrameNextFrame());
+
+    IEnumerator CaptureHomeFrameNextFrame()
+    {
+        yield return null;
+        CaptureHomeFrame();
+    }
+
+    void CaptureHomeFrame()
+    {
+        Camera head = Camera.main;
+        OVRCameraRig rig = Object.FindFirstObjectByType<OVRCameraRig>();
+        Transform space = rig != null ? rig.trackingSpace : null;
+        Transform eye = rig != null ? rig.centerEyeAnchor : head != null ? head.transform : null;
+        if (space == null && eye == null)
+            return;
+
+        Vector3 forward = space != null ? space.forward : eye.forward;
+        forward = Vector3.ProjectOnPlane(forward, Vector3.up);
+        if (forward.sqrMagnitude < 1e-4f)
+            forward = Vector3.forward;
+        _homeRotation = Quaternion.LookRotation(forward.normalized, Vector3.up);
+
+        float eyeHeight = eye != null ? eye.localPosition.y : 1.6f;
+        bool floorLevel = OVRManager.instance == null ||
+                          OVRManager.instance.trackingOriginType != OVRManager.TrackingOrigin.EyeLevel;
+        Vector3 origin = space != null ? space.position : eye.position;
+        _homeEye = origin + (floorLevel ? Vector3.up * Mathf.Clamp(eyeHeight, 0.8f, 2.2f) : Vector3.zero);
+        _homeReady = true;
+    }
+
+    void EnsureHomeFrame()
+    {
+        if (!_homeReady)
+            CaptureHomeFrame();
+    }
+
+    static void EnsureCanvasInput()
+    {
+        if (Object.FindAnyObjectByType<EventSystem>() != null)
+            return;
+
+        var go = new GameObject("EventSystem");
+        go.AddComponent<EventSystem>();
+        go.AddComponent<PointableCanvasModule>();
     }
 
     // ---------- Start menu (game modes) ----------
 
     const float StartMenuWidth = 0.22f;
+    const float MaxStartPanelWidth = 0.44f; // widest child (Fix Snapping)
+    const float SidePanelGap = 0.10f;
 
     void BuildStartMenu()
     {
         _startMenu = MenuPanel.Create("Start Menu", "Brick Builder", new Vector2(StartMenuWidth, 0.15f), CreateHandle());
+        _startMenu.AttachHorizonBackplate();
         _startMenu.Close();
     }
 
@@ -165,6 +284,7 @@ public class Sandbox : MonoBehaviour
                 break;
             yield return null;
         }
+        CaptureHomeFrame();
         OpenStartMenu();
     }
 
@@ -178,8 +298,9 @@ public class Sandbox : MonoBehaviour
 
     void OpenStartMenu()
     {
+        _startupMenuPending = false;
         ShowStartHome();
-        (Vector3 position, Quaternion rotation) = InFrontOfUser(0f, 0.05f);
+        (Vector3 position, Quaternion rotation) = InHomeFrame(0f, 0.05f);
         _startMenu.Open(position, rotation);
     }
 
@@ -187,29 +308,109 @@ public class Sandbox : MonoBehaviour
     {
         var buttons = new List<(string, System.Action)>
         {
-            ("Free Build", () => _startMenu.Close()),
-            ("Build a Set", ShowSetList),
-            ("Build It Yourself", ShowBuildYourselfList),
-            ("Get New Sets", _downloadMenu.Show),
+            ("Parts Bin", _partsBin.Show),
+            ("Build a Set", ShowBuildYourselfList),
         };
-        if (_setBuilder.IsBuilding)
-            buttons.Add(("Exit Current Set", () => { _setBuilder.ExitSet(); _startMenu.Close(); }));
+        int finishIndex = -1;
         if (_partsBin.IsActive)
         {
-            buttons.Add(($"Show Parts Bin  <size=70%><color=#AAB>{_partsBin.SetTitle}</color></size>",
-                         () => { _startMenu.Close(); _partsBin.Show(); }));
-            buttons.Add(("Finish Model", () => { _partsBin.FinishModel(); }));
-            buttons.Add(("Stop Building It Yourself", () => { _partsBin.End(); ShowStartHome(); }));
+            buttons.Add(("Finish Model", OnFinishModelClicked));
+            finishIndex = buttons.Count - 1;
+            buttons.Add(("Separate Model", () => _partsBin.SeparateModel()));
         }
+
+        if (HasModelContent() && _trashCan == null)
+            buttons.Add(("Show Trashcan", SpawnTrashCan));
+        if (UndoHistory.CanUndo)
+            buttons.Add(("Undo", Undo));
+        if (HasSaveableContent())
+            buttons.Add(("Save Model", SaveEverything));
+        buttons.Add(("Load Model", OpenModelMenu));
+        if (HasModelContent())
+            buttons.Add(("Fix Snapping", OpenSnapEditor));
+
         buttons.Add(("Settings", ShowSettings));
-        buttons.Add(("Start Over", OnStartOverClicked));
-        List<MenuButton> created = FillStartMenu("Brick Builder", "The left controller's menu button brings you back here", buttons);
-        _startOverButton = created[created.Count - 1];
+        int startOverIndex = -1;
+        if (HasClearableContent())
+        {
+            buttons.Add(("Start Over", OnStartOverClicked));
+            startOverIndex = buttons.Count - 1;
+        }
+        List<IMenuButtonView> created = FillStartMenu("Brick Builder", "The left controller's menu button brings you back here", buttons);
+        _finishModelButton = finishIndex >= 0 ? created[finishIndex] : null;
+        RefreshFinishMenuLabel();
+        _startOverButton = startOverIndex >= 0 ? created[startOverIndex] : null;
         _startOverArmedUntil = 0f;
+        _homeScreenVersion = StartMenuVersion;
+        _startToolSignature = StartToolSignature();
     }
 
-    MenuButton _startOverButton;
+    /// <summary>Opens Build It Yourself as a Start child screen, from the Parts Bin's Load Set.</summary>
+    public void OpenBuildYourself()
+    {
+        if (!_startMenu.IsOpen)
+            OpenStartMenu();
+        ShowBuildYourselfList();
+    }
+
+    bool HasModelContent() =>
+        Brick.AllPlaced().Any(b => b != null);
+
+    bool HasSaveableContent() =>
+        SaveableBricks().Count > 0 || WristInventory.Export().Count > 0;
+
+    bool HasClearableContent() =>
+        HasSaveableContent() || _trashCan != null || UndoHistory.CanUndo;
+
+    string StartToolSignature() =>
+        $"{(HasModelContent() && _trashCan == null)}|{UndoHistory.CanUndo}|{HasSaveableContent()}|" +
+        $"{HasModelContent()}|{_partsBin != null && _partsBin.IsActive}|{HasClearableContent()}";
+
+    // Keep the dynamic tool rows honest while the home screen stays open. Only rebuild when
+    // the visible set of rows actually changes, and never while a confirmation is armed.
+    void UpdateStartTools()
+    {
+        if (_partsBin == null || !_startMenu.IsOpen || _homeScreenVersion != StartMenuVersion)
+            return;
+        if (Time.unscaledTime < _nextStartToolCheck)
+            return;
+        _nextStartToolCheck = Time.unscaledTime + 0.25f;
+        if (_startOverArmedUntil > Time.time || _finishLabelArmed || _partsBin.FinishArmed)
+            return;
+        if (StartToolSignature() == _startToolSignature)
+            return;
+        ShowStartHome();
+    }
+
+    IMenuButtonView _startOverButton;
     float _startOverArmedUntil;
+    int _homeScreenVersion = -1;
+    string _startToolSignature = "";
+    float _nextStartToolCheck;
+    IMenuButtonView _finishModelButton;
+    IMenuButtonView _finishLabelButton; // the start-menu button whose label last matched _finishLabelArmed
+    bool _finishLabelArmed;
+
+    // Finish Model asks for a second click; the Parts Bin header shares the same armed state.
+    void OnFinishModelClicked()
+    {
+        if (_partsBin.ConfirmFinish())
+            _partsBin.FinishModel();
+        RefreshFinishMenuLabel();
+    }
+
+    // Only writes on a change, so it doesn't fight MarqueeText while the button is pointed at.
+    void RefreshFinishMenuLabel()
+    {
+        if (_finishModelButton == null || _finishModelButton.Label == null)
+            return;
+        bool armed = _partsBin.FinishArmed;
+        if (_finishModelButton == _finishLabelButton && armed == _finishLabelArmed)
+            return;
+        _finishLabelButton = _finishModelButton;
+        _finishLabelArmed = armed;
+        _finishModelButton.Label.text = armed ? "Click again to finish" : "Finish Model";
+    }
 
     // First click asks for confirmation; a second click within 3 seconds starts over.
     void OnStartOverClicked()
@@ -244,16 +445,16 @@ public class Sandbox : MonoBehaviour
             buttons.Add(($"{set.title}  <size=70%><color=#AAB>{set.setNumber} · {set.PartCount} parts</color></size>",
                          () =>
                          {
-                             _startMenu.Close();
-                             CloseBuildMenus();
                              _setBuilder.ExitSet();
+                             ShowStartHome();
                              _partsBin.Begin(chosen);
                          }));
         }
         if (buttons.Count > 0)
             buttons.Add(("Remove a Set", () => ShowRemoveSetList(ShowBuildYourselfList)));
+        buttons.Add(("Get New Sets", () => _downloadMenu.Show(ShowBuildYourselfList)));
         buttons.Add(("Back", ShowStartHome));
-        FillStartMenu("Build It Yourself", buttons.Count == 1 ? "No sets added yet" : "Get a set's parts and build it your way", buttons);
+        FillStartMenu("Build a Set", buttons.Count <= 2 ? "No sets added yet" : "Get a set's parts and build it your way", buttons);
     }
 
     // Every set, to pick one to remove. The first click on a set asks to confirm; a second one within
@@ -262,7 +463,7 @@ public class Sandbox : MonoBehaviour
     {
         var sets = SetData.LoadAll().Where(s => s.HasInventory || s.HasSteps).OrderBy(s => s.title).ToList();
         var buttons = new List<(string, System.Action)>();
-        List<MenuButton> created = null;
+        List<IMenuButtonView> created = null;
         SetData armed = null;
         float armedUntil = 0f;
         for (int i = 0; i < sets.Count; i++)
@@ -286,7 +487,7 @@ public class Sandbox : MonoBehaviour
                 }
                 armed = set;
                 armedUntil = Time.time + 3f;
-                MenuButton button = created[index];
+                IMenuButtonView button = created[index];
                 if (button != null && button.Label != null)
                     button.Label.text = $"Click again to remove {set.title} and its instructions";
             }));
@@ -364,41 +565,93 @@ public class Sandbox : MonoBehaviour
     /// <summary>Counts start menu screens shown, so a screen can tell whether it's still the one showing.</summary>
     internal int StartMenuVersion { get; private set; }
 
+    /// <summary>Marks the Start content as a custom child screen (e.g. the snap editor).</summary>
+    internal void MarkStartChild() => StartMenuVersion++;
+
+    internal void SetStartSubtitle(string subtitle)
+    {
+        if (_startMenu != null && _startMenu.IsOpen)
+            _startMenu.SetSubtitle(subtitle);
+    }
+
     // Rebuilds the start menu as a subtitle plus a column of buttons.
-    internal List<MenuButton> FillStartMenu(string title, string subtitle, List<(string label, System.Action onClick)> buttons)
+    internal List<IMenuButtonView> FillStartMenu(string title, string subtitle,
+        List<(string label, System.Action onClick)> buttons, float width = StartMenuWidth,
+        float topGap = 0f, float extraHeight = 0f)
     {
         StartMenuVersion++;
-        var created = new List<MenuButton>();
+        _finishModelButton = null;
+        _finishLabelButton = null;
+        var created = new List<IMenuButtonView>();
         const float buttonHeight = 0.028f, gap = 0.006f;
         _startMenu.ClearContent();
         _startMenu.SetTitle(title);
-        _startMenu.SetSize(new Vector2(StartMenuWidth, 0.075f + buttons.Count * (buttonHeight + gap)));
+        _startMenu.SetSize(new Vector2(width, 0.075f + buttons.Count * (buttonHeight + gap) + topGap + extraHeight));
 
         float y = _startMenu.ContentTop - 0.008f;
-        MenuStyle.CreateText(_startMenu.Content, subtitle, new Vector3(0f, y, -0.001f), new Vector2(StartMenuWidth - 0.03f, 0.011f));
-        y -= 0.012f + gap + buttonHeight * 0.5f;
+        if (_startMenu.Horizon != null)
+            _startMenu.Horizon.SetSubtitle(subtitle);
+        else
+            MenuStyle.CreateText(_startMenu.Content, subtitle, new Vector3(0f, y, -0.001f), new Vector2(width - 0.03f, 0.011f));
+        y -= 0.012f + gap + buttonHeight * 0.5f + topGap;
 
         foreach ((string label, System.Action onClick) in buttons)
         {
-            MenuButton button = MenuButton.Create(_startMenu.Content, label, new Vector3(0f, y, 0f),
-                                                  new Vector2(StartMenuWidth - 0.03f, buttonHeight), MenuStyle.Button, label);
-            button.Clicked += onClick;
-            created.Add(button);
+            Vector2 size = new Vector2(width - 0.03f, buttonHeight);
+            IMenuButtonView button;
+            if (_startMenu.Horizon != null)
+            {
+                HorizonButtonStyle style = StartButtonStyle(label);
+                button = HorizonButton.Create(_startMenu.Horizon.Content, _startMenu.Horizon, style, label,
+                                              new Vector3(0f, y, 0f), size, label);
+            }
+            else
+            {
+                button = MenuButton.Create(_startMenu.Content, label, new Vector3(0f, y, 0f), size,
+                                           MenuStyle.Button, label);
+            }
+
+            if (button != null)
+            {
+                button.Clicked += onClick;
+                created.Add(button);
+            }
             y -= buttonHeight + gap;
         }
         return created;
     }
 
+    static HorizonButtonStyle StartButtonStyle(string label)
+    {
+        // The home screen has no single primary action: every row is an entry point.
+        if (label.StartsWith("Start Over") || label.StartsWith("Delete") || label.StartsWith("Click again") ||
+            label == "Cancel")
+            return HorizonButtonStyle.Destructive;
+        return HorizonButtonStyle.Secondary;
+    }
+
     void CloseBuildMenus()
     {
-        _mainMenu.Close();
-        _partsPanel.Close();
-        _modelMenu.Close();
-        _colorPanel.Close();
+        if (_mainMenu != null) _mainMenu.Close();
+        if (_partsPanel != null) _partsPanel.Close();
+        if (_modelMenu != null) _modelMenu.Close();
+        if (_colorPanel != null) _colorPanel.Close();
     }
 
     void Update()
     {
+        UpdatePartFocus();
+
+        // When a grab button goes down, so the grab timing can show how long the Select event took to arrive.
+        if (OVRInput.GetDown(OVRInput.RawButton.LIndexTrigger))
+            ActionLog.NoteGrabInput(0, "L trigger");
+        if (OVRInput.GetDown(OVRInput.RawButton.RIndexTrigger))
+            ActionLog.NoteGrabInput(1, "R trigger");
+        if (OVRInput.GetDown(OVRInput.RawButton.LHandTrigger))
+            ActionLog.NoteGrabInput(0, "L grip");
+        if (OVRInput.GetDown(OVRInput.RawButton.RHandTrigger))
+            ActionLog.NoteGrabInput(1, "R grip");
+
         // The Start Over confirmation times out.
         if (_startOverArmedUntil > 0f && Time.time >= _startOverArmedUntil)
         {
@@ -407,14 +660,28 @@ public class Sandbox : MonoBehaviour
                 _startOverButton.Label.text = "Start Over";
         }
 
+        // The Finish Model confirmation times out, or was cancelled from the bin.
+        RefreshFinishMenuLabel();
+        UpdateStartTools();
+        UpdateSavedModelRename();
+        UpdateSaveNameKeyboard();
+        UpdateSavedModelPreviews();
+
         if (OVRInput.GetDown(OVRInput.RawButton.Y))
-            TogglePartsMenu();
-        if (OVRInput.GetDown(OVRInput.RawButton.B))
-            ToggleColorMenu();
+            _partsBin.Toggle();
         if (OVRInput.GetDown(OVRInput.RawButton.A))
             DuplicateHeld();
+        UpdateCueBallColor();
         if (OVRInput.GetDown(OVRInput.RawButton.X))
-            ToggleLock();
+            PressX();
+        if (_unlockPressed)
+        {
+            // Independent of the down check: a quick tap can go down and up in the same frame.
+            if (OVRInput.GetUp(OVRInput.RawButton.X))
+                ReleaseX();
+            else if (_unlockPreviewing)
+                HoldX();
+        }
         UpdatePendingLock();
         AutoLock();
         if (OVRInput.GetDown(OVRInput.RawButton.Start))
@@ -469,9 +736,12 @@ public class Sandbox : MonoBehaviour
     void Undo()
     {
         if (Brick.Held.Count > 0)
+        {
             ShowMessage("Let go first, then undo");
-        else
-            ShowMessage(UndoHistory.Undo() ? "Undone" : "Nothing to undo");
+            return;
+        }
+        string undone = UndoHistory.Undo();
+        ShowMessage(undone != null ? $"Undone: {undone}" : "Nothing to undo");
     }
 
     /// <summary>Whether a part is in the game (with the app or made on the headset), without loading it.</summary>
@@ -513,6 +783,43 @@ public class Sandbox : MonoBehaviour
         _colorPanel.Open(position, rotation);
     }
 
+    /// <summary>
+    /// A pose in the stable home frame (the Meta-button recenter origin), not the live head.
+    /// Offset right/down from the home center and face the home frame.
+    /// </summary>
+    public (Vector3, Quaternion) InHomeFrame(float right, float down, float distance = -1f)
+    {
+        EnsureHomeFrame();
+        float d = distance > 0f ? distance : menuDistance;
+        Vector3 forward = _homeRotation * Vector3.forward;
+        Vector3 rightDir = _homeRotation * Vector3.right;
+        Vector3 position = _homeEye + forward * d + rightDir * right + Vector3.down * down;
+        return (position, _homeRotation);
+    }
+
+    /// <summary>
+    /// A fixed side slot hinged from its inner edge at the Start panel's spawn distance.
+    /// The panel is yawed inward so its face points back toward the home frame.
+    /// </summary>
+    public (Vector3, Quaternion) PanelSlot(bool rightSide, float width, float down, float distance = -1f)
+    {
+        EnsureHomeFrame();
+        float d = distance > 0f ? distance : menuDistance;
+        float innerOffset = MaxStartPanelWidth * 0.5f + SidePanelGap;
+        Vector3 forward = _homeRotation * Vector3.forward;
+        Vector3 rightDir = _homeRotation * Vector3.right;
+        Vector3 inner = _homeEye + forward * d + rightDir * (rightSide ? innerOffset : -innerOffset) +
+                        Vector3.down * down;
+
+        // Yaw the panel inward, toward the player, instead of leaving it parallel to the view plane.
+        const float inward = 0.36f;
+        Vector3 look = (forward + rightDir * (rightSide ? inward : -inward)).normalized;
+        Quaternion rotation = Quaternion.LookRotation(look, Vector3.up);
+        Vector3 localRight = rotation * Vector3.right;
+        Vector3 center = inner + localRight * ((rightSide ? 1f : -1f) * width * 0.5f);
+        return (center, rotation);
+    }
+
     // A pose in front of the player's head: offset to the right and down, upright, facing them.
     public (Vector3, Quaternion) InFrontOfUser(float right, float down, float distance = -1f)
     {
@@ -532,7 +839,6 @@ public class Sandbox : MonoBehaviour
 
     const float MainWidth = 0.15f, ButtonHeight = 0.026f, ButtonGap = 0.006f, SectionGap = 0.012f;
     const int CategoriesPerPage = 8;
-    const int PartsPerPage = 16;
 
     List<string> _categories = new List<string>();
     int _categoryPage;
@@ -553,14 +859,12 @@ public class Sandbox : MonoBehaviour
             .OrderBy(c => System.Array.IndexOf(CategoryOrder, c) is int i && i >= 0 ? i : CategoryOrder.Length)
             .ThenBy(c => c)
             .ToList();
-        bool hasBaseplate = catalog.parts.Any(p => p != null && p.Category == BaseplateCategory);
-
         // Categories are shown a page at a time, with a Prev/Next row when there are more than fit.
         _categories = categories;
         bool paged = categories.Count > CategoriesPerPage;
         int categoryRows = Mathf.Min(categories.Count, CategoriesPerPage) + (paged ? 1 : 0);
 
-        int buttonCount = categoryRows + (hasBaseplate ? 1 : 0) + 1 + 1 + 3 + 1;
+        int buttonCount = categoryRows + 1 + 1 + 3 + 1;
         float height = 0.045f + buttonCount * (buttonHeight + gap) + sectionGap * 3f;
 
         _mainMenu = MenuPanel.Create("Parts Menu", "Parts", new Vector2(width, height), CreateHandle());
@@ -574,16 +878,8 @@ public class Sandbox : MonoBehaviour
         y -= categoryRows * (buttonHeight + gap);
 
         y -= sectionGap;
-        if (hasBaseplate)
-        {
-            MenuButton baseplate = MenuButton.Create(_mainMenu.Content, "Baseplate", new Vector3(0f, y, 0f), buttonSize,
-                                                     MenuStyle.Button, "Get Baseplate");
-            baseplate.Clicked += SpawnBaseplate;
-            y -= buttonHeight + gap;
-        }
-
         MenuButton trash = MenuButton.Create(_mainMenu.Content, "Trash", new Vector3(0f, y, 0f), buttonSize,
-                                             MenuStyle.Button, "Get Trash Can");
+                                             MenuStyle.Button, "Show Trash Can");
         trash.Clicked += SpawnTrashCan;
         y -= buttonHeight + gap;
 
@@ -593,7 +889,7 @@ public class Sandbox : MonoBehaviour
         y -= buttonHeight + gap + sectionGap;
 
         MenuButton save = MenuButton.Create(_mainMenu.Content, "Save", new Vector3(0f, y, 0f), buttonSize,
-                                            MenuStyle.Button, "Save Everything");
+                                            MenuStyle.Button, "Save Model");
         save.Clicked += SaveEverything;
         y -= buttonHeight + gap;
 
@@ -657,6 +953,7 @@ public class Sandbox : MonoBehaviour
         {
             foreach (MenuButton button in _categoryButtons.Values)
                 button.SetSelected(false);
+            _focusedPart = null;
         };
     }
 
@@ -673,43 +970,73 @@ public class Sandbox : MonoBehaviour
             return;
         _modelMenu.Close(); // it opens in the same spot
 
-        int pageCount = Mathf.CeilToInt(parts.Count / (float)PartsPerPage);
+        int columns = PartPickerSettings.Columns;
+        int rows = PartPickerSettings.Rows;
+        const float margin = 0.01f, toggleHeight = 0.044f, pagingHeight = 0.03f;
+        float availableWidth = PartPickerSettings.BaseWidth - margin * 3f;
+        float availableHeight = PartPickerSettings.BaseHeight - 0.04f - margin - toggleHeight - pagingHeight;
+        _cellSize = PartGridLayout.CellSize(availableWidth, availableHeight, columns, rows);
+
+        List<PartGridLayout.Page<BrickPartData>> pages = PartGridLayout.Paginate(parts,
+            PartGridLayout.Footprint, PartPickerSettings.PreviewScale, _cellSize, columns, rows);
+        int pageCount = Mathf.Max(1, pages.Count);
         _partsPage = Mathf.Clamp(page, 0, pageCount - 1);
-        List<BrickPartData> pageParts = parts.Skip(_partsPage * PartsPerPage).Take(PartsPerPage).ToList();
+        PartGridLayout.Page<BrickPartData> current = pages.Count > 0 ? pages[_partsPage] : null;
 
-        // One cell size per category, big enough for its largest part, so every page matches.
-        float largest = parts.Max(p => Mathf.Max(p.bodyBounds.size.x, p.bodyBounds.size.y, p.bodyBounds.size.z));
-        _cellSize = Mathf.Max(0.05f, largest + 0.02f);
-        const float labelHeight = 0.012f, margin = 0.01f, pagingHeight = 0.03f;
-
-        int columns = Mathf.Min(partColumns, parts.Count);
-        int rows = Mathf.CeilToInt(Mathf.Min(parts.Count, PartsPerPage) / (float)columns);
-        var size = new Vector2(columns * _cellSize + margin * 2f,
-                               0.04f + rows * (_cellSize + labelHeight) + margin + (pageCount > 1 ? pagingHeight : 0f));
-
+        var size = new Vector2(PartPickerSettings.BaseWidth, PartPickerSettings.BaseHeight);
+        ClearPartPreviews();
         _partsPanel.ClearContent();
-        _previews.Clear();
         _partsPanel.SetTitle(Plural(category));
         _partsPanel.SetSize(size);
 
-        for (int i = 0; i < pageParts.Count; i++)
-        {
-            int column = i % columns, row = i / columns;
-            var cellCenter = new Vector3(
-                -size.x * 0.5f + margin + _cellSize * (column + 0.5f),
-                _partsPanel.ContentTop - row * (_cellSize + labelHeight) - _cellSize * 0.5f,
-                0f);
+        float left = -size.x * 0.5f + margin;
+        float top = _partsPanel.ContentTop;
+        float toggleY = top - 0.033f;
+        float headingY = top - 0.008f;
+        float gridTop = top - toggleHeight;
 
-            SpawnPreview(pageParts[i], cellCenter);
-            MenuStyle.CreateText(_partsPanel.Content, pageParts[i].ShortName,
-                cellCenter + new Vector3(0f, -_cellSize * 0.5f - labelHeight * 0.4f, -0.001f),
-                new Vector2(_cellSize - 0.004f, labelHeight * 0.8f));
+        float tx = left;
+        float previewStart = tx;
+        AddPartToggle("80%", !PartPickerSettings.SmallerPreviews, 0.042f, ref tx, toggleY,
+                      () => { PartPickerSettings.SetPreviewScale(false); ShowPartsPage(_openCategory, _partsPage); });
+        AddPartToggle("60%", PartPickerSettings.SmallerPreviews, 0.042f, ref tx, toggleY,
+                      () => { PartPickerSettings.SetPreviewScale(true); ShowPartsPage(_openCategory, _partsPage); });
+        float previewEnd = tx;
+        tx += 0.008f;
+        float panelStart = tx;
+        AddPartToggle("Standard", !PartPickerSettings.LargePanel, 0.062f, ref tx, toggleY,
+                      () => { PartPickerSettings.SetPanelSize(false); ShowPartsPage(_openCategory, _partsPage); });
+        AddPartToggle("Large", PartPickerSettings.LargePanel, 0.062f, ref tx, toggleY,
+                      () => { PartPickerSettings.SetPanelSize(true); ShowPartsPage(_openCategory, _partsPage); });
+        float panelEnd = tx;
+        AddPartHeading("Preview Size", previewStart, previewEnd, headingY);
+        AddPartHeading("Panel Size", panelStart, panelEnd, headingY);
+
+        float gridWidth = columns * _cellSize;
+        if (current != null)
+        {
+            float pitchY = _cellSize + PartPickerSettings.LabelBandHeight;
+            foreach (PartGridLayout.Placement<BrickPartData> placement in current.placements)
+            {
+                BrickPartData part = placement.item;
+                float spanWidth = placement.columnSpan * _cellSize;
+                float spanHeight = placement.rowSpan * pitchY - PartPickerSettings.LabelBandHeight;
+                float centerX = left + placement.column * _cellSize + spanWidth * 0.5f;
+                float rowTop = gridTop - placement.row * pitchY;
+                float centerY = rowTop - spanHeight * 0.5f;
+                float previewZ = Mathf.Min(_cellSize * 0.5f, spanHeight * 0.5f);
+                SpawnPartPreview(part, new Vector3(centerX, centerY, 0f),
+                                 new Vector2(spanWidth, spanHeight), placement.scale, previewZ);
+                MenuStyle.CreatePartLabel(_partsPanel.Content, part.ShortName,
+                    new Vector3(centerX, rowTop - spanHeight - PartPickerSettings.LabelBandHeight * 0.5f, -0.001f),
+                    new Vector2(spanWidth - 0.004f, PartPickerSettings.LabelBandHeight - 0.002f));
+            }
         }
 
         if (pageCount > 1)
         {
-            MenuStyle.AddPagingRow(_partsPanel.Content, -size.y * 0.5f + margin + pagingHeight * 0.4f, size.x - margin * 2f,
-                         _partsPage, pageCount, p => ShowPartsPage(category, p));
+            MenuStyle.AddPagingRow(_partsPanel.Content, -size.y * 0.5f + margin + pagingHeight * 0.4f,
+                         gridWidth, _partsPage, pageCount, p => ShowPartsPage(category, p));
         }
 
         if (!_partsPanel.IsOpen)
@@ -722,28 +1049,173 @@ public class Sandbox : MonoBehaviour
         }
     }
 
-    // A real brick sitting in a menu cell, tilted so you can see its studs. Grabbing it takes it out.
-    void SpawnPreview(BrickPartData part, Vector3 cellCenter)
+    void AddPartToggle(string label, bool selected, float width, ref float x, float y, System.Action onClick)
     {
-        Brick brick = SpawnBrick(part, _colorIndex, _partsPanel.Content);
-        brick.IsPreview = true;
-
-        Quaternion tilt = Quaternion.Euler(-25f, 0f, 0f);
-        Vector3 center = cellCenter + new Vector3(0f, 0f, -_cellSize * 0.5f);
-        brick.transform.localRotation = tilt;
-        brick.transform.localPosition = center - tilt * brick.BodyBounds.center;
-
-        _previews[brick] = (part, cellCenter);
+        MenuButton button = MenuButton.Create(_partsPanel.Content, label, new Vector3(x + width * 0.5f, y, 0f),
+                                              new Vector2(width, 0.02f), MenuStyle.Button, label);
+        button.SetSelected(selected);
+        button.Clicked += onClick;
+        x += width + 0.004f;
     }
 
-    // When a preview is taken, put a fresh one in its place so the menu is never empty.
+    void AddPartHeading(string text, float start, float end, float y)
+    {
+        TextMeshPro label = MenuStyle.CreateText(_partsPanel.Content, text,
+            new Vector3((start + end) * 0.5f, y, -0.001f), new Vector2(end - start, 0.01f));
+        label.color = MenuStyle.Muted;
+    }
+
+    PartPreviewSlot SpawnPartPreview(BrickPartData part, Vector3 localPosition, Vector2 slotSize,
+                                     float previewScale, float previewZ)
+    {
+        Brick brick = SpawnBrick(part, _colorIndex);
+        PartPreviewSlot slot = PartPreviewSlot.Create(_partsPanel.Content, part.partId, localPosition,
+            slotSize, previewZ, brick, previewScale);
+        slot.Data = part;
+        slot.Selected += OnPartSlotSelected;
+        _partSlots.Add(slot);
+        _partBrickSlots[brick] = slot;
+        return slot;
+    }
+
+    // When a preview is physically taken, put a fresh one in its place so the menu is never empty.
     void OnPreviewTaken(Brick brick, bool wholeGroupGrab)
     {
-        if (!_previews.TryGetValue(brick, out (BrickPartData part, Vector3 cellCenter) slot))
+        if (!_partBrickSlots.TryGetValue(brick, out PartPreviewSlot slot))
             return;
-        _previews.Remove(brick);
-        if (_partsPanel != null && _partsPanel.IsOpen)
-            SpawnPreview(slot.part, slot.cellCenter);
+        BrickPartData part = slot != null ? slot.Data as BrickPartData : null;
+        Vector3 position = slot != null ? slot.BaseLocalPosition : Vector3.zero;
+        Vector2 size = slot != null ? slot.SlotSize : Vector2.one * _cellSize;
+        float scale = slot != null ? slot.BaseScale : PartPickerSettings.PreviewScale;
+        _partBrickSlots.Remove(brick);
+        _partSlots.Remove(slot);
+        if (_focusedPart == slot)
+            _focusedPart = null;
+        if (slot != null)
+            Destroy(slot.gameObject);
+        if (part != null && _partsPanel != null && _partsPanel.IsOpen)
+        {
+            float previewZ = Mathf.Min(_cellSize * 0.5f, size.y * 0.5f);
+            SpawnPartPreview(part, position, size, scale, previewZ);
+        }
+    }
+
+    void OnPartSlotSelected(PartPreviewSlot slot, bool wholeGroupGrab, PointerEvent evt)
+    {
+        if (slot == null || !(slot.Data is BrickPartData part))
+            return;
+        Brick real = SpawnBrick(part, _colorIndex);
+        real.IsPreview = false;
+        real.MarkSpawnedFromMenu();
+        real.transform.SetPositionAndRotation(slot.Preview.transform.position, slot.Preview.transform.rotation);
+        real.transform.localScale = Vector3.one;
+        StartCoroutine(ZipPartToHand(real, evt));
+    }
+
+    void UpdatePartFocus()
+    {
+        if (_partsPanel == null || !_partsPanel.IsOpen)
+            return;
+
+        PartPreviewSlot focus = null;
+        foreach (PartPreviewSlot slot in _partSlots)
+        {
+            if (slot != null && slot.RayHover)
+            {
+                focus = slot;
+                break;
+            }
+        }
+
+        PartPreviewSlot handFocus = null;
+        if (focus == null)
+        {
+            float nearest = 0.085f;
+            for (int hand = 0; hand < 2; hand++)
+            {
+                Transform anchor = WristInventory.HandTransform(hand);
+                if (anchor == null)
+                    continue;
+                foreach (PartPreviewSlot slot in _partSlots)
+                {
+                    if (slot == null)
+                        continue;
+                    float distance = Vector3.Distance(anchor.position, slot.transform.position);
+                    if (distance >= nearest)
+                        continue;
+                    nearest = distance;
+                    handFocus = slot;
+                }
+            }
+        }
+
+        foreach (PartPreviewSlot slot in _partSlots)
+        {
+            if (slot != null)
+                slot.SetHandFocus(slot == handFocus);
+        }
+        if (focus == null)
+            focus = handFocus;
+
+        _focusedPart = focus;
+    }
+
+    void ClearPartPreviews()
+    {
+        _focusedPart = null;
+        foreach (PartPreviewSlot slot in _partSlots)
+        {
+            if (slot != null)
+                Destroy(slot.gameObject);
+        }
+        _partSlots.Clear();
+        _partBrickSlots.Clear();
+    }
+
+    IEnumerator ZipPartToHand(Brick brick, PointerEvent evt)
+    {
+        if (brick == null)
+            yield break;
+        RayInteractor ray = null;
+        if (UniqueIdentifier.TryGetInstanceFromIdentifier(Context.Global.GetInstance(), evt.Identifier, out RayInteractor foundRay))
+            ray = foundRay;
+        Vector3 handPoint = ray != null ? ray.Origin : evt.Pose.position;
+        int hand = WristInventory.ClosestHand(handPoint);
+        if (hand < 0)
+            hand = 0;
+        Vector3 start = brick.transform.position;
+        Vector3 target = WristInventory.HandPosition(hand);
+        float duration = 0.25f, t = 0f;
+        while (t < duration && brick != null)
+        {
+            t += Time.deltaTime;
+            float k = Mathf.Clamp01(t / duration);
+            float eased = k * k * (3f - 2f * k);
+            brick.transform.position = Vector3.Lerp(start, target, eased);
+            yield return null;
+        }
+        if (brick == null)
+            yield break;
+        brick.transform.position = target;
+
+        brick.BeginRemoteHold(hand);
+        StartCoroutine(ReleasePartRemoteWhenUp(brick, hand));
+    }
+
+    IEnumerator ReleasePartRemoteWhenUp(Brick brick, int hand)
+    {
+        yield return null; // let the selection frame finish
+        while (brick != null && brick.IsRemoteHeld && PartControllerButtonHeld(hand))
+            yield return null;
+        if (brick != null)
+            brick.EndRemoteHold();
+    }
+
+    static bool PartControllerButtonHeld(int hand)
+    {
+        if (hand == 0)
+            return OVRInput.Get(OVRInput.RawButton.LIndexTrigger) || OVRInput.Get(OVRInput.RawButton.LHandTrigger);
+        return OVRInput.Get(OVRInput.RawButton.RIndexTrigger) || OVRInput.Get(OVRInput.RawButton.RHandTrigger);
     }
 
     // ---------- Colors ----------
@@ -786,12 +1258,12 @@ public class Sandbox : MonoBehaviour
         _colorIndex = index;
         RefreshColorDisplays();
 
-        foreach (Brick preview in _previews.Keys)
+        foreach (PartPreviewSlot slot in _partSlots)
         {
-            if (preview == null)
+            if (slot == null || slot.Preview == null)
                 continue;
-            ApplyColor(preview, _colorIndex);
-            preview.Rebuild();
+            ApplyColor(slot.Preview, _colorIndex);
+            slot.Preview.Rebuild();
         }
     }
 
@@ -831,36 +1303,41 @@ public class Sandbox : MonoBehaviour
         brick.colorCode = entry.code;
     }
 
-    void SpawnBaseplate()
-    {
-        BrickPartData part = catalog.parts.FirstOrDefault(p => p != null && p.Category == BaseplateCategory);
-        if (part == null)
-            return;
-
-        Brick baseplate = SpawnBrick(part, Mathf.Max(0, BrickColors.IndexOfCode(BaseplateColorCode)));
-        (Vector3 position, Quaternion rotation) = InFrontOfUser(0f, 0.3f, menuDistance + 0.1f);
-        baseplate.transform.SetPositionAndRotation(position - rotation * baseplate.BodyBounds.center, rotation);
-    }
-
     // Only one trash can at a time: getting a new one removes the old one.
     void SpawnTrashCan()
     {
         if (_trashCan != null)
             Destroy(_trashCan);
 
-        var bounds = new Bounds(new Vector3(0f, TrashCan.Size.y * 0.5f, 0f), TrashCan.Size);
-        GameObject trash = CreateGrabbableProp("Trash Can", TrashCan.BuildMesh(), bounds, MenuStyle.Panel);
+        BrickPartData part = FindPart("92926");
+        if (part == null || part.mesh == null)
+        {
+            ShowMessage("Trash can part 92926 isn't available");
+            return;
+        }
+
+        Bounds bounds = part.mesh.bounds;
+        float height = part.bodyBounds.size.y > 0.001f ? part.bodyBounds.size.y : Mathf.Max(0.001f, bounds.size.y);
+        float scale = 0.10f / height; // a giant 10 cm LEGO rubbish bin
+        GameObject trash = CreateGrabbableProp("Trash Can", part.mesh, bounds, MenuStyle.Handle);
+        trash.transform.localScale = Vector3.one * scale;
         trash.AddComponent<TrashCan>();
         _trashCan = trash;
 
-        (Vector3 position, Quaternion rotation) = InFrontOfUser(0.25f, 0.4f);
+        (Vector3 position, Quaternion rotation) = InFrontOfUser(0.25f, 0.35f, 0.40f);
+        position -= rotation * new Vector3(0f, bounds.min.y * scale, 0f); // sit its base at the spawn point
         trash.transform.SetPositionAndRotation(position, rotation);
     }
 
-    public Transform CreateHandle()
+    public Transform CreateHandle(bool faceUser = true)
     {
-        var size = new Vector3(0.09f, 0.012f, 0.012f);
-        GameObject handle = CreateGrabbableProp("Menu Handle", MeshBuilder.Box(size), new Bounds(Vector3.zero, size), MenuStyle.Handle);
+        // Horizon Home-style control bar: a thin rounded pill below the panel with a central grip area.
+        const float width = 0.12f, height = 0.012f, depth = 0.0012f, radius = 0.006f;
+        var size = new Vector3(width, height, depth);
+        GameObject handle = CreateGrabbableProp("Menu Handle",
+            MeshBuilder.RoundedSlab(width, height, depth, radius),
+            new Bounds(Vector3.zero, size), MenuStyle.Handle);
+        MenuHandleRayDrag.AddTo(handle, faceUser);
         return handle.transform;
     }
 
@@ -911,6 +1388,370 @@ public class Sandbox : MonoBehaviour
         SaveOrAskToReplace(bricks, progress);
     }
 
+    // ---------- Unlocking one pointed-at piece ----------
+
+    // X pointing at a locked piece previews that piece in green and unlocks only it on release. The press
+    // decides the mode: pointing at a locked piece starts this, anywhere else does what X did before.
+    bool _unlockPressed;      // the press belongs to the unlock feature, not ToggleLock
+    bool _unlockPreviewing;   // the press hit a locked piece, so X held follows the cue ball and X up may commit
+    Brick _unlockBody;
+    int _unlockPiece = -1;
+    Brick _unlockBrick;
+    GameObject _unlockPreview;
+    Material _unlockPreviewMaterial;
+    Transform _leftCueBall;
+    MeshRenderer _leftCueBallRenderer;
+    bool _cueBallGreen;
+
+    const float UnlockPreviewScale = 1.02f;
+    const float CueBallDiameter = 0.012f; // 80% of 1.5 cm
+    // 1 cm: between the ball radius (0.6 cm) and the 32 mm grab boxes of a collapsed locked body.
+    const float UnlockContactRadius = 0.01f;
+    const int IgnoreRaycastLayer = 2;
+    const int UnlockOverlapBufferSize = 128;
+    readonly Collider[] _unlockOverlaps = new Collider[UnlockOverlapBufferSize];
+    readonly HashSet<Brick> _unlockSeen = new HashSet<Brick>();
+    static readonly int UnlockColorId = Shader.PropertyToID("_Color");
+    static readonly int UnlockBaseColorId = Shader.PropertyToID("_BaseColor");
+    static readonly Color CueBallGreen = new Color(0.2f, 1f, 0.3f, 1f);
+    const string UnlockPreviewResource = "UnlockPreview";
+    const string UnlockPreviewShader = "Quest Brick Builder/Unlock Preview";
+
+    // X pressed: start a preview on a locked piece, or keep today's lock/unlock behaviour.
+    void PressX()
+    {
+        CancelUnlockPreview();
+        if (!TryFindUnlockTarget(out Brick body, out int piece, out Brick brick))
+        {
+            ToggleLock();
+            return;
+        }
+
+        _unlockPressed = true;
+        if (body != null && Brick.Held.Count > 0)
+        {
+            // Consumed, but inert until release: bodies are swapped for loose bricks when a piece comes out,
+            // which can't be done under a hand, and a different target must not start previewing mid-press.
+            ShowMessage("Put the model down to unlock a piece");
+            return;
+        }
+        _unlockPreviewing = true;
+        SelectUnlockTarget(body, piece, brick);
+    }
+
+    // X held: the preview follows the cue ball. Moving it onto another locked piece selects that one; losing
+    // contact clears the preview, and releasing then cancels.
+    void HoldX()
+    {
+        if (!TryFindUnlockTarget(out Brick body, out int piece, out Brick brick)
+            || body != null && Brick.Held.Count > 0)
+        {
+            ClearUnlockPreview();
+            return;
+        }
+        SelectUnlockTarget(body, piece, brick);
+    }
+
+    // X released: unlock the piece under the cue ball now, or cancel if it lost contact. A press that started
+    // a preview never falls back to the old X action: that is the deliberate cancel.
+    void ReleaseX()
+    {
+        if (!_unlockPressed)
+            return;
+        bool previewing = _unlockPreviewing;
+        _unlockPressed = false;
+        _unlockPreviewing = false;
+        if (!previewing)
+        {
+            ClearUnlockPreview();
+            return;
+        }
+
+        // Re-cast on release: a quick tap can go down and up in one frame, and the preview may be a frame old.
+        if (!TryFindUnlockTarget(out Brick body, out int piece, out Brick brick)
+            || body != null && Brick.Held.Count > 0)
+        {
+            ClearUnlockPreview();
+            return;
+        }
+
+        ClearUnlockPreview();
+        if (body != null)
+            UnlockBodyPiece(body, piece);
+        else if (brick != null)
+            UnlockBrick(brick);
+    }
+
+    void SelectUnlockTarget(Brick body, int piece, Brick brick)
+    {
+        if (body == _unlockBody && piece == _unlockPiece && brick == _unlockBrick && _unlockPreview != null)
+            return;
+        ClearUnlockPreview();
+        _unlockBody = body;
+        _unlockPiece = piece;
+        _unlockBrick = brick;
+        ShowUnlockPreview();
+    }
+
+    // A see-through green copy of the piece, parented to what carries it so it follows the model exactly.
+    // Drawn over the body so a piece covered by other pieces can still be seen before letting go of X.
+    void ShowUnlockPreview()
+    {
+        LockedBody.Piece piece;
+        Transform carrier;
+        if (_unlockBody != null)
+        {
+            if (_unlockPiece < 0 || _unlockPiece >= _unlockBody.Locked.pieces.Count)
+                return;
+            piece = _unlockBody.Locked.pieces[_unlockPiece];
+            carrier = _unlockBody.transform;
+        }
+        else if (_unlockBrick != null && _unlockBrick.part != null)
+        {
+            piece = PreviewPieceOf(_unlockBrick);
+            carrier = _unlockBrick.transform;
+        }
+        else
+        {
+            return;
+        }
+
+        Mesh mesh = piece.part != null ? piece.part.mesh : null;
+        Material material = UnlockPreviewMaterial;
+        if (mesh == null || material == null)
+            return;
+
+        _unlockPreview = new GameObject("Unlock Preview");
+        _unlockPreview.layer = IgnoreRaycastLayer; // never the target of the next raycast
+        _unlockPreview.transform.SetParent(carrier, false);
+        Vector3 middle = piece.part != null ? piece.part.bodyBounds.center : Vector3.zero;
+        _unlockPreview.transform.localPosition =
+            piece.position - piece.rotation * (middle * (UnlockPreviewScale - 1f));
+        _unlockPreview.transform.localRotation = piece.rotation;
+        _unlockPreview.transform.localScale = Vector3.one * UnlockPreviewScale;
+        _unlockPreview.AddComponent<MeshFilter>().sharedMesh = mesh;
+        MeshRenderer renderer = _unlockPreview.AddComponent<MeshRenderer>();
+        renderer.sharedMaterials = Enumerable.Repeat(material, Mathf.Max(1, mesh.subMeshCount)).ToArray();
+        renderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+
+        // A small green dot at the piece's middle, so it can be found even deep inside the body.
+        GameObject marker = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+        marker.name = "Unlock Preview Marker";
+        marker.layer = IgnoreRaycastLayer; // out of the way of the next frame's raycast, before its collider goes
+        Collider markerCollider = marker.GetComponent<Collider>();
+        if (markerCollider != null)
+        {
+            markerCollider.enabled = false;
+            if (Application.isPlaying)
+                Destroy(markerCollider);
+            else
+                DestroyImmediate(markerCollider);
+        }
+        marker.transform.SetParent(_unlockPreview.transform, false);
+        marker.transform.localPosition = middle;
+        marker.transform.localScale = Vector3.one * (0.012f / UnlockPreviewScale);
+        MeshRenderer markerRenderer = marker.GetComponent<MeshRenderer>();
+        markerRenderer.sharedMaterial = material;
+        markerRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+    }
+
+    // A brick as a piece posed in its own space, for the preview copy.
+    LockedBody.Piece PreviewPieceOf(Brick brick)
+    {
+        LockedBody.Piece piece = PieceOf(brick);
+        piece.position = Vector3.zero;
+        piece.rotation = Quaternion.identity;
+        return piece;
+    }
+
+    // The green ghost material. The URP Lit ghost ignores ZTest, so the preview uses its own tiny unlit
+    // shader (Resources/UnlockPreview) that always passes the depth test: the selected piece shows through
+    // the body covering it.
+    Material UnlockPreviewMaterial
+    {
+        get
+        {
+            if (_unlockPreviewMaterial != null)
+                return _unlockPreviewMaterial;
+            Material source = Resources.Load<Material>(UnlockPreviewResource);
+            if (source == null)
+            {
+                Shader shader = Shader.Find(UnlockPreviewShader);
+                if (shader != null)
+                    source = new Material(shader);
+            }
+            if (source == null && brickPrefab != null)
+                source = brickPrefab.ghostMaterial;
+            if (source == null)
+                return null;
+            _unlockPreviewMaterial = new Material(source) { name = "Unlock Preview" };
+            _unlockPreviewMaterial.SetColor(UnlockColorId, FlashSingle);
+            _unlockPreviewMaterial.SetColor(UnlockBaseColorId, FlashSingle);
+            return _unlockPreviewMaterial;
+        }
+    }
+
+    void ClearUnlockPreview()
+    {
+        if (_unlockPreview != null)
+        {
+            if (Application.isPlaying)
+                Destroy(_unlockPreview);
+            else
+                DestroyImmediate(_unlockPreview);
+        }
+        _unlockPreview = null;
+        _unlockBody = null;
+        _unlockPiece = -1;
+        _unlockBrick = null;
+    }
+
+    void CancelUnlockPreview()
+    {
+        _unlockPressed = false;
+        _unlockPreviewing = false;
+        ClearUnlockPreview();
+    }
+
+    // The nearest locked piece in contact with the left controller's cue ball, within its contact radius.
+    // Loose bricks, the controller/grab colliders, menus and the preview itself are ignored.
+    bool TryFindUnlockTarget(out Brick body, out int piece, out Brick brick)
+    {
+        body = null;
+        piece = -1;
+        brick = null;
+        Transform ball = CueBall();
+        if (ball == null)
+            return false;
+
+        int count = Physics.OverlapSphereNonAlloc(ball.position, UnlockContactRadius, _unlockOverlaps,
+                                                 ~(1 << IgnoreRaycastLayer), QueryTriggerInteraction.Collide);
+        float best = float.MaxValue;
+        _unlockSeen.Clear();
+        for (int i = 0; i < count; i++)
+        {
+            Collider collider = _unlockOverlaps[i];
+            if (collider == null || IsIgnoredUnlockCollider(collider))
+                continue;
+            Brick hitBrick = collider.GetComponentInParent<Brick>();
+            if (hitBrick == null || !hitBrick.isActiveAndEnabled || !_unlockSeen.Add(hitBrick))
+                continue;
+
+            if (hitBrick.IsLockedBody)
+            {
+                int nearest = LockedBody.NearestPiece(hitBrick.Locked.pieces,
+                                                      hitBrick.transform.InverseTransformPoint(ball.position));
+                if (nearest < 0)
+                    continue;
+                Vector3 centre = hitBrick.transform.TransformPoint(hitBrick.Locked.pieces[nearest].position);
+                float distance = (centre - ball.position).sqrMagnitude;
+                if (distance < best)
+                {
+                    best = distance;
+                    body = hitBrick;
+                    piece = nearest;
+                    brick = null;
+                }
+            }
+            else if (hitBrick.IsSectionLocked)
+            {
+                Vector3 point = collider.ClosestPoint(ball.position);
+                float distance = (point - ball.position).sqrMagnitude;
+                if (distance < best)
+                {
+                    best = distance;
+                    body = null;
+                    piece = -1;
+                    brick = hitBrick;
+                }
+            }
+        }
+        return body != null || brick != null;
+    }
+
+    // Hand and controller colliders sit around the cue ball and would contend with every model; the preview
+    // itself must never become the next target either.
+    bool IsIgnoredUnlockCollider(Collider collider)
+    {
+        if (_unlockPreview != null && collider.transform.IsChildOf(_unlockPreview.transform))
+            return true;
+        return collider.GetComponentInParent<OVRCameraRig>() != null
+            || collider.GetComponentInParent<ControllerRef>() != null
+            || collider.GetComponentInParent<HandRef>() != null
+            || collider.GetComponentInParent<OVRHand>() != null
+            || collider.GetComponentInParent<GrabInteractor>() != null;
+    }
+
+    // The left controller's cue ball: the small visible OculusCursor at the controller tip. The SDK menu
+    // ray is disabled while interacting with bricks, and the RayInteractor itself may be inactive, so find
+    // the cursor by its material and take the one nearest the left hand. Null when it isn't available
+    // (controller not tracked, hand mode), in which case X behaves as before.
+    // Our own cue ball: the SDK cursor is not reliably present while interacting with bricks, and the
+    // nearest OculusCursorMaterial object can be a static leftover. A small sphere 2 cm in front of the
+    // left hand is always available and matches the visible pointer ball.
+    Transform CueBall()
+    {
+        Transform anchor = CueBallAnchor(out Vector3 offset);
+        if (anchor == null)
+        {
+            if (_leftCueBall != null)
+                _leftCueBall.gameObject.SetActive(false);
+            return null;
+        }
+
+        if (_leftCueBall == null)
+        {
+            GameObject ball = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            ball.name = "Unlock Cue Ball";
+            ball.layer = IgnoreRaycastLayer;
+            Collider collider = ball.GetComponent<Collider>();
+            if (collider != null)
+            {
+                collider.enabled = false;
+                Destroy(collider);
+            }
+            ball.transform.localScale = Vector3.one * CueBallDiameter;
+            _leftCueBall = ball.transform;
+            _leftCueBallRenderer = ball.GetComponent<MeshRenderer>();
+            _leftCueBallRenderer.sharedMaterial = MenuStyle.Material;
+            _leftCueBallRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            MenuStyle.Tint(_leftCueBallRenderer, Color.white);
+        }
+        if (_leftCueBall.parent != anchor)
+            _leftCueBall.SetParent(anchor, false);
+        _leftCueBall.localPosition = offset;
+        _leftCueBall.localRotation = Quaternion.identity;
+        if (!_leftCueBall.gameObject.activeSelf)
+            _leftCueBall.gameObject.SetActive(true);
+        return _leftCueBall;
+    }
+
+    // Pin to the grab location only. The pointer pose is sometimes active and sometimes not (the ray is
+    // suspended during brick interaction), and switching between the two made the ball jump while the
+    // thumbstick was moving. ControllerPointer lines the ball up with the visible pointer ball.
+    Transform CueBallAnchor(out Vector3 offset) => ControllerPointer.Anchor(0, out offset);
+
+    // Green while a locked piece is in contact; white otherwise. Only the left cue ball is tinted.
+    void UpdateCueBallColor()
+    {
+        if (CueBall() == null)
+        {
+            SetCueBallGreen(false);
+            return;
+        }
+        SetCueBallGreen(TryFindUnlockTarget(out _, out _, out _));
+    }
+
+    void SetCueBallGreen(bool green)
+    {
+        if (green == _cueBallGreen)
+            return;
+        _cueBallGreen = green;
+        if (_leftCueBallRenderer == null)
+            return;
+        MenuStyle.Tint(_leftCueBallRenderer, green ? CueBallGreen : Color.white);
+    }
+
     // X locks the loose pieces of a model into it (so they can't be knocked or pulled off), or, when the
     // model has none, unlocks the pieces locked most recently. The model is the one being held, or else
     // the one the left controller is touching.
@@ -957,15 +1798,20 @@ public class Sandbox : MonoBehaviour
     {
         List<Brick> model = target.WholeModel();
         List<Brick> loose = model.Where(b => !b.IsSectionLocked).ToList();
+        UndoHistory.Step step = UndoHistory.BeginLock();
         if (loose.Count > 0)
         {
-            LockLoose(model, loose, automatic: false);
+            int locked = LockLoose(model, loose, automatic: false, step);
+            if (locked > 0)
+                UndoHistory.CommitLock(step, $"locking {Pieces(locked)}");
         }
         else if (GameSettings.CollapseLocked && model.Where(b => b.IsLockedBody).Select(b => b.Locked.unit).Distinct().Count() > 1)
         {
             // Nothing loose, but the model is several locked groups snapped together: join them first, so the whole
             // model comes along even with a one-finger grab. (Pressing X again unlocks, as usual.)
-            int groups = JoinGroups(model);
+            int groups = JoinGroups(model, step);
+            if (groups > 1)
+                UndoHistory.CommitLock(step, $"joining {groups} locked groups");
             ShowMessage($"Joined {groups} locked groups into one ({Pieces(model.Sum(b => b.PieceCount))}). " +
                         "Press X again to unlock the last pieces you locked");
         }
@@ -974,27 +1820,31 @@ public class Sandbox : MonoBehaviour
             // Everything's locked: undo the most recent lock only.
             int newest = model.Max(b => b.LockedSection);
             int total = model.Sum(b => b.PieceCount);
-            int unlocked = Unlock(model, newest);
+            int unlocked = Unlock(model, newest, step);
+            if (unlocked > 0)
+                UndoHistory.CommitLock(step, $"unlocking {Pieces(unlocked)}");
             ShowMessage(unlocked == total
                 ? $"Unlocked {Pieces(unlocked)}"
                 : $"Unlocked the last {Pieces(unlocked)} ({total - unlocked} still locked)");
         }
-        UndoHistory.Clear(); // its steps refer to bricks that may have just been swapped for other objects
     }
 
     static string Pieces(int count) => count == 1 ? "1 piece" : $"{count} pieces";
 
     // Locks a model's loose pieces as a new section. Automatic locks (see AutoLock) only speak up when the drift
     // check finds something not fully plugged in.
-    void LockLoose(List<Brick> model, List<Brick> loose, bool automatic)
+    int LockLoose(List<Brick> model, List<Brick> loose, bool automatic, UndoHistory.Step step)
     {
         int section = Brick.NewestSection + 1;
         foreach (Brick brick in loose)
+        {
+            UndoHistory.NoteSection(step, brick);
             brick.SetLockedSection(section);
+        }
         int total = model.Sum(b => b.PieceCount);
         LockedBody.Drift.Clear();
         if (GameSettings.CollapseLocked)
-            Collapse(model);
+            Collapse(model, step);
         string locked = automatic
             ? $"Locked {Pieces(loose.Count)} automatically. X unlocks them"
             : loose.Count == total
@@ -1011,14 +1861,15 @@ public class Sandbox : MonoBehaviour
         }
         else if (automatic)
         {
-            return;
+            return loose.Count;
         }
         ShowMessage(locked);
+        return loose.Count;
     }
 
     // Makes all of a model's locked groups one group (the biggest one's), rebuilt as one locked body.
     // Returns how many groups there were.
-    int JoinGroups(List<Brick> model)
+    int JoinGroups(List<Brick> model, UndoHistory.Step step)
     {
         List<Brick> bodies = model.Where(b => b.IsLockedBody).ToList();
         int groups = bodies.Select(b => b.Locked.unit).Distinct().Count();
@@ -1034,8 +1885,8 @@ public class Sandbox : MonoBehaviour
             }
         }
         foreach (Brick body in bodies)
-            Remove(body);
-        SpawnLockedBodies(pieces);
+            UndoHistory.Hide(step, body);
+        SpawnLockedBodies(step, pieces);
         return groups;
     }
 
@@ -1091,7 +1942,8 @@ public class Sandbox : MonoBehaviour
         _autoLockAt = float.MaxValue;
 
         var loose = new HashSet<Brick>(Brick.AllPlaced().Where(b => !b.IsSectionLocked && !b.IsLockedBody && b.part != null));
-        bool any = false;
+        UndoHistory.Step step = UndoHistory.BeginLock();
+        int locked = 0;
         while (loose.Count > 0)
         {
             Brick start = loose.First();
@@ -1101,11 +1953,10 @@ public class Sandbox : MonoBehaviour
             loose.Remove(start);
             if (model.Count < 2 || modelLoose.Count == 0)
                 continue; // a piece on its own isn't part of a model yet
-            LockLoose(model, modelLoose, automatic: true);
-            any = true;
+            locked += LockLoose(model, modelLoose, automatic: true, step);
         }
-        if (any)
-            UndoHistory.Clear(); // its steps refer to bricks that were just swapped for locked bodies
+        if (locked > 0)
+            UndoHistory.CommitLock(step, $"auto-locking {Pieces(locked)}");
     }
 
     // Small red markers where the drift check found a stud or pin not fully in, shown for a few seconds.
@@ -1132,7 +1983,7 @@ public class Sandbox : MonoBehaviour
     // if they touch several); pieces attached to none start a new group. Locked groups never merge with each
     // other, so two of them snapped together can still be taken apart until they're unlocked. Only the
     // groups that changed are rebuilt.
-    void Collapse(List<Brick> model)
+    void Collapse(List<Brick> model, UndoHistory.Step step)
     {
         List<Brick> fresh = model.Where(b => !b.IsLockedBody && b.IsSectionLocked && b.part != null).ToList();
         List<Brick> bodies = model.Where(b => b.IsLockedBody).ToList();
@@ -1180,16 +2031,16 @@ public class Sandbox : MonoBehaviour
         }
 
         foreach (Brick brick in fresh)
-            Remove(brick);
+            UndoHistory.Hide(step, brick);
         foreach (Brick body in rebuilt)
-            Remove(body);
-        SpawnLockedBodies(pieces);
+            UndoHistory.Hide(step, body);
+        SpawnLockedBodies(step, pieces);
     }
 
     // Turns the pieces locked in the given section back into loose bricks, which flash so you can see what
     // came loose: green for a piece on its own, yellow for pieces that came off still joined together.
     // Returns how many.
-    int Unlock(List<Brick> model, int section)
+    int Unlock(List<Brick> model, int section, UndoHistory.Step step)
     {
         int unlocked = 0;
         var stay = new List<LockedBody.Piece>();
@@ -1200,6 +2051,7 @@ public class Sandbox : MonoBehaviour
             {
                 if (brick.LockedSection == section)
                 {
+                    UndoHistory.NoteSection(step, brick);
                     brick.SetLockedSection(0);
                     loose.Add(brick);
                     unlocked++;
@@ -1213,7 +2065,7 @@ public class Sandbox : MonoBehaviour
             {
                 if (piece.section == section)
                 {
-                    loose.Add(SpawnPiece(piece));
+                    loose.Add(SpawnPiece(step, piece));
                     unlocked++;
                 }
                 else
@@ -1221,11 +2073,42 @@ public class Sandbox : MonoBehaviour
                     stay.Add(piece);
                 }
             }
-            Remove(brick);
+            UndoHistory.Hide(step, brick);
         }
-        SpawnLockedBodies(stay);
+        SpawnLockedBodies(step, stay);
         FlashUnlocked(loose);
         return unlocked;
+    }
+
+    // Unlocks one piece of a locked body. Only that body is rebuilt, from the pieces left in it; the loose
+    // piece comes out of the body's bond, and the rest of the body keeps it.
+    void UnlockBodyPiece(Brick body, int pieceIndex)
+    {
+        List<LockedBody.Piece> pieces = PiecesOf(body);
+        if (pieceIndex < 0 || pieceIndex >= pieces.Count)
+            return;
+        UndoHistory.Step step = UndoHistory.BeginLock();
+        LockedBody.Piece chosen = pieces[pieceIndex];
+        Brick loose = SpawnPiece(step, chosen);
+        loose.LeaveBond();
+        pieces.RemoveAt(pieceIndex);
+        UndoHistory.Hide(step, body);
+        if (pieces.Count > 0)
+            SpawnLockedBodies(step, pieces);
+        UndoHistory.CommitLock(step, "unlocking 1 piece");
+        FlashUnlocked(new List<Brick> { loose });
+        ShowMessage($"Unlocked {Pieces(1)}");
+    }
+
+    // Unlocks one locked brick that isn't collapsed into a body.
+    void UnlockBrick(Brick brick)
+    {
+        UndoHistory.Step step = UndoHistory.BeginLock();
+        UndoHistory.NoteSection(step, brick);
+        brick.SetLockedSection(0);
+        UndoHistory.CommitLock(step, "unlocking 1 piece");
+        FlashUnlocked(new List<Brick> { brick });
+        ShowMessage($"Unlocked {Pieces(1)}");
     }
 
     static readonly Color FlashSingle = new Color(0.2f, 1f, 0.3f, 0.75f);
@@ -1286,6 +2169,7 @@ public class Sandbox : MonoBehaviour
         _partsBin.Forget(brick);
         brick.gameObject.SetActive(false);
         Destroy(brick.gameObject);
+        UndoHistory.ForgetBricks(new[] { brick });
     }
 
     // A loose brick for a piece that's been unlocked.
@@ -1305,12 +2189,29 @@ public class Sandbox : MonoBehaviour
         return brick;
     }
 
+    // A loose brick made by a lock action: Undo destroys it again.
+    Brick SpawnPiece(UndoHistory.Step step, LockedBody.Piece piece)
+    {
+        Brick brick = SpawnPiece(piece);
+        UndoHistory.NoteCreated(step, brick);
+        return brick;
+    }
+
     /// <summary>
     /// Builds locked bodies out of pieces posed in the room: one brick per rigid group. Bodies whose pieces
     /// belonged to a bond join it (a bond that's still a saved number is left for the caller, in Locked.bonds).
     /// </summary>
     List<Brick> SpawnLockedBodies(List<LockedBody.Piece> pieces) =>
         SpawnBodies(LockedBody.Build(pieces, MenuStyle.Material, transparentMaterial));
+
+    // Bodies made by a lock action: Undo destroys them again.
+    List<Brick> SpawnLockedBodies(UndoHistory.Step step, List<LockedBody.Piece> pieces)
+    {
+        List<Brick> bodies = SpawnLockedBodies(pieces);
+        foreach (Brick body in bodies)
+            UndoHistory.NoteCreated(step, body);
+        return bodies;
+    }
 
     // A carrier brick for each built body, at its pose.
     List<Brick> SpawnBodies(List<(LockedBody body, Vector3 position, Quaternion rotation)> built)
@@ -1417,43 +2318,95 @@ public class Sandbox : MonoBehaviour
     // Asks whether to replace the save you loaded or make a new one (straight to a new one if there's none).
     void SaveOrAskToReplace(List<Brick> bricks, ModelFile.SetProgress progress)
     {
+        if (!_startMenu.IsOpen)
+            OpenStartMenu();
+
         if (_workingSave == null || !System.IO.File.Exists(_workingSave))
         {
-            SaveModel(bricks, includeInventory: true, progress);
+            PromptSaveAs(bricks, progress);
             return;
         }
 
-        if (_saveChoice == null)
-            _saveChoice = MenuPanel.Create("Save Choice", "Save Everything", new Vector2(0.24f, 0.13f), CreateHandle());
-        _saveChoice.ClearContent();
-        float y = _saveChoice.ContentTop - 0.012f;
-        MenuStyle.CreateText(_saveChoice.Content, $"You loaded \"{_workingTitle}\". Replace it with what's here now?",
-            new Vector3(0f, y, -0.001f), new Vector2(0.22f, 0.012f));
-        y -= 0.026f;
-        var size = new Vector2(0.21f, 0.024f);
-        MenuButton replace = MenuButton.Create(_saveChoice.Content, "Replace", new Vector3(0f, y, 0f), size,
-                                               MenuStyle.ButtonActive, $"Replace \"{_workingTitle}\"");
-        replace.Clicked += () => { _saveChoice.Close(); SaveModel(SaveableBricks(), includeInventory: true, progress, _workingSave); };
-        y -= 0.028f;
-        MenuButton asNew = MenuButton.Create(_saveChoice.Content, "Save as New", new Vector3(0f, y, 0f), size,
-                                             MenuStyle.Button, "Keep It and Save a New Model");
-        asNew.Clicked += () => { _saveChoice.Close(); SaveModel(SaveableBricks(), includeInventory: true, progress); };
-        y -= 0.028f;
-        MenuButton cancel = MenuButton.Create(_saveChoice.Content, "Cancel", new Vector3(0f, y, 0f), size, MenuStyle.Button, "Cancel");
-        cancel.Clicked += _saveChoice.Close;
+        var buttons = new List<(string, System.Action)>
+        {
+            ("Save", () =>
+            {
+                SaveModel(bricks, includeInventory: true, progress, _workingSave);
+                ShowStartHome();
+            }),
+            ("Save As", () => PromptSaveAs(bricks, progress)),
+            ("Cancel", ShowStartHome),
+        };
+        FillStartMenu("Save Model", $"Save over \"{_workingTitle}\", or save a copy", buttons);
+    }
 
-        (Vector3 position, Quaternion rotation) = InFrontOfUser(0f, 0f, 0.45f);
-        _saveChoice.Open(position, rotation);
+    void PromptSaveAs(List<Brick> bricks, ModelFile.SetProgress progress, string initial = null)
+    {
+        _saveNameBricks = bricks;
+        _saveNameProgress = progress;
+        _saveNameKeyboard = TouchScreenKeyboard.Open(initial ?? ModelFile.NextAutoName(),
+            TouchScreenKeyboardType.Default, false, false, false, false, "Model name");
+        if (_saveNameKeyboard == null)
+            ShowMessage("The Quest keyboard couldn't open");
+    }
+
+    void UpdateSaveNameKeyboard()
+    {
+        if (_saveNameKeyboard == null)
+            return;
+        SetStartSubtitle($"Save Model: {_saveNameKeyboard.text}");
+        switch (_saveNameKeyboard.status)
+        {
+            case TouchScreenKeyboard.Status.Done:
+                string name = _saveNameKeyboard.text.Trim();
+                _saveNameKeyboard = null;
+                if (name.Length == 0)
+                {
+                    ShowMessage("Enter a model name");
+                    PromptSaveAs(_saveNameBricks, _saveNameProgress);
+                    return;
+                }
+                if (ModelFile.List().Any(info => string.Equals(info.title, name, System.StringComparison.OrdinalIgnoreCase)))
+                {
+                    ShowMessage($"\"{name}\" already exists. Choose another name");
+                    PromptSaveAs(_saveNameBricks, _saveNameProgress, name);
+                    return;
+                }
+                ShowSaveNameConfirm(name);
+                break;
+            case TouchScreenKeyboard.Status.Canceled:
+            case TouchScreenKeyboard.Status.LostFocus:
+                _saveNameKeyboard = null;
+                ShowStartHome();
+                break;
+        }
+    }
+
+    void ShowSaveNameConfirm(string name)
+    {
+        var buttons = new List<(string, System.Action)>
+        {
+            ("Save", () =>
+            {
+                SaveModel(_saveNameBricks, includeInventory: true, _saveNameProgress, name: name);
+                ShowStartHome();
+            }),
+            ("Change Name", () => PromptSaveAs(_saveNameBricks, _saveNameProgress, name)),
+            ("Cancel", ShowStartHome),
+        };
+        FillStartMenu("Save Model", $"Save as \"{name}\"?", buttons);
     }
 
     void SaveModel(List<Brick> bricks, bool includeInventory = false, ModelFile.SetProgress progress = null,
-                   string replacePath = null)
+                   string replacePath = null, string name = null)
     {
-        string name = replacePath != null ? _workingTitle : ModelFile.NextAutoName();
-        ModelFile.Info saved = ModelFile.Save(name, bricks, includeInventory, progress, _partsBin.IsFromBin, replacePath);
+        string saveName = replacePath != null
+            ? _workingTitle
+            : string.IsNullOrWhiteSpace(name) ? ModelFile.NextAutoName() : name.Trim();
+        ModelFile.Info saved = ModelFile.Save(saveName, bricks, includeInventory, progress, _partsBin.IsFromBin, replacePath);
         ModelThumbnail.Make(saved.path, FindPart, ColorForCode); // the load screen shows it without rebuilding the model
         _workingSave = saved.path; // saving again offers to replace this one
-        _workingTitle = name;
+        _workingTitle = saveName;
 
         int partCount = bricks.Sum(b => b.PieceCount);
         string details = $"{partCount} {(partCount == 1 ? "part" : "parts")}";
@@ -1462,20 +2415,210 @@ public class Sandbox : MonoBehaviour
             details += $" + {stacks} on wrists";
         if (progress != null)
             details += $", {_partsBin.SetTitle} in progress";
-        ShowMessage(replacePath != null ? $"Replaced \"{name}\" ({details})" : $"Saved \"{name}\" ({details})");
-        if (_modelMenu.IsOpen)
+        ShowMessage(replacePath != null ? $"Replaced \"{saveName}\" ({details})" : $"Saved \"{saveName}\" ({details})");
+        if (_modelMenu != null && _modelMenu.IsOpen)
             _modelMenu.Refresh();
     }
 
+    const int SavedModelsPerPage = 5;
+
     void OpenModelMenu()
     {
-        if (_modelMenu.IsOpen)
-            return;
+        if (!_startMenu.IsOpen)
+            OpenStartMenu();
+        ShowSavedModels();
+    }
 
-        // Beside the main menu, where the parts panel would go.
-        _partsPanel.Close();
-        Transform main = _mainMenu.transform;
-        _modelMenu.Open(main.TransformPoint(new Vector3(_mainMenu.Size.x * 0.5f + 0.17f, 0f, 0f)), main.rotation);
+    // Saved Models is a Start child screen; thumbnails remain in ModelMenu for now.
+    void ShowSavedModels()
+    {
+        List<ModelFile.Info> models = ModelFile.List();
+        int pageCount = Mathf.Max(1, Mathf.CeilToInt(models.Count / (float)SavedModelsPerPage));
+        _savedModelsPage = Mathf.Clamp(_savedModelsPage, 0, pageCount - 1);
+        _savedModelAction = null;
+        _savedModelDeletePath = null;
+        _savedModelPreviews.Clear();
+
+        var pageModels = models.Skip(_savedModelsPage * SavedModelsPerPage).Take(SavedModelsPerPage).ToList();
+        var buttons = new List<(string, System.Action)>();
+        foreach (ModelFile.Info info in pageModels)
+        {
+            ModelFile.Info chosen = info;
+            buttons.Add((info.title, () => ShowSavedModelActions(chosen)));
+        }
+        buttons.Add(("Back", ShowStartHome));
+
+        const float listWidth = 0.26f;
+        float extraHeight = pageCount > 1 ? 0.038f : 0f;
+        List<IMenuButtonView> created = FillStartMenu("Saved Models", models.Count == 0
+            ? "No saved models yet. Use Save Model, or grip a model and press X."
+            : "Choose a model", buttons, listWidth, 0f, extraHeight);
+        for (int i = 0; i < pageModels.Count && i < created.Count; i++)
+        {
+            IMenuButtonView button = created[i];
+            if (button == null)
+                continue;
+            if (button.transform is RectTransform rect)
+            {
+                rect.anchoredPosition = new Vector2(HorizonPanelOverlay.ToUnits(new Vector2(-0.035f, 0f)).x,
+                                                     rect.anchoredPosition.y);
+                rect.sizeDelta = HorizonPanelOverlay.ToUnits(new Vector2(0.17f, 0.028f));
+            }
+            button.Label.alignment = TextAlignmentOptions.Left;
+            if (button is HorizonButton horizon)
+                horizon.SetLabelLeftPadding(14f);
+
+            float y = _startMenu.ContentTop - 0.040f - i * 0.034f;
+            AddSavedModelPreview(pageModels[i],
+                new Vector3(listWidth * 0.5f - 0.032f, y, -0.014f), 0.044f);
+        }
+        if (pageCount > 1)
+            AddSavedModelsPager(pageCount);
+    }
+
+    void AddSavedModelsPager(int pageCount)
+    {
+        float y = -_startMenu.Size.y * 0.5f + 0.020f;
+        if (_startMenu.Horizon != null)
+            _startMenu.Horizon.AddText("Page", $"{_savedModelsPage + 1} / {pageCount}",
+                new Vector2(0f, y), new Vector2(0.09f, 0.012f), 14f,
+                TextAlignmentOptions.Center, MenuStyle.Muted);
+        else
+            MenuStyle.CreateText(_startMenu.Content, $"{_savedModelsPage + 1} / {pageCount}",
+                new Vector3(0f, y, -0.001f), new Vector2(0.09f, 0.012f));
+
+        if (_savedModelsPage > 0)
+            AddStartPagerButton("<", -0.085f, y, () => { _savedModelsPage--; ShowSavedModels(); });
+        if (_savedModelsPage < pageCount - 1)
+            AddStartPagerButton(">", 0.085f, y, () => { _savedModelsPage++; ShowSavedModels(); });
+    }
+
+    void AddStartPagerButton(string label, float x, float y, System.Action onClick)
+    {
+        IMenuButtonView button;
+        if (_startMenu.Horizon != null)
+            button = HorizonButton.Create(_startMenu.Horizon.Content, _startMenu.Horizon,
+                HorizonButtonStyle.Secondary, label, new Vector3(x, y, 0f),
+                new Vector2(0.04f, 0.02f), label);
+        else
+            button = MenuButton.Create(_startMenu.Content, label, new Vector3(x, y, 0f),
+                new Vector2(0.04f, 0.02f), MenuStyle.Button, label);
+        if (button != null)
+            button.Clicked += onClick;
+    }
+
+    void UpdateSavedModelPreviews()
+    {
+        foreach (Transform preview in _savedModelPreviews)
+        {
+            if (preview != null)
+                preview.Rotate(0f, 30f * Time.deltaTime, 0f, Space.Self);
+        }
+    }
+
+    void AddSavedModelPreview(ModelFile.Info info, Vector3 localPosition, float size)
+    {
+        System.DateTime written = System.IO.File.GetLastWriteTimeUtc(info.path);
+        if (!SavedModelThumbnails.TryGetValue(info.path, out var cached) || cached.written != written)
+        {
+            ModelThumbnail.Data data = ModelThumbnail.Load(info.path);
+            if (data == null)
+                data = ModelThumbnail.Make(info.path, FindPart, ColorForCode);
+            (Mesh mesh, Material[] materials) = ModelThumbnail.ToMesh(data, MenuStyle.Material, transparentMaterial);
+            if (mesh == null)
+                return;
+            cached = (written, mesh, materials);
+            SavedModelThumbnails[info.path] = cached;
+        }
+        Mesh previewMesh = cached.mesh;
+        Material[] previewMaterials = cached.materials;
+
+        var preview = new GameObject("Model Preview");
+        preview.transform.SetParent(_startMenu.Content, false);
+        preview.transform.localPosition = localPosition;
+        preview.transform.localRotation = Quaternion.Euler(-20f, 0f, 0f);
+        var model = new GameObject("Mesh");
+        model.transform.SetParent(preview.transform, false);
+        model.AddComponent<MeshFilter>().sharedMesh = previewMesh;
+        model.AddComponent<MeshRenderer>().sharedMaterials = previewMaterials;
+
+        Bounds bounds = previewMesh.bounds;
+        float largest = Mathf.Max(bounds.size.x, bounds.size.y, bounds.size.z, 0.001f);
+        preview.transform.localScale = Vector3.one * (size / largest);
+        model.transform.localPosition = -bounds.center;
+        _savedModelPreviews.Add(preview.transform);
+    }
+
+    void ShowSavedModelActions(ModelFile.Info info)
+    {
+        _savedModelAction = info;
+        _savedModelPreviews.Clear();
+        bool armed = _savedModelDeletePath == info.path && Time.time < _savedModelDeleteUntil;
+        var buttons = new List<(string, System.Action)>
+        {
+            ("Load", () => { _startMenu.Close(); LoadModel(info.path); }),
+            ("Rename", () => StartSavedModelRename(info)),
+            (armed ? "Click again to delete" : "Delete", () => OnSavedModelDelete(info)),
+            ("Back", ShowSavedModels),
+        };
+        FillStartMenu(info.title, $"Last saved {info.saved:MMM d, h:mm tt}", buttons, 0.36f, 0.11f);
+        AddSavedModelPreview(info, new Vector3(0f, _startMenu.ContentTop - 0.090f, -0.016f), 0.075f);
+    }
+
+    void StartSavedModelRename(ModelFile.Info info)
+    {
+        _savedModelRenamePath = info.path;
+        _savedModelKeyboard = TouchScreenKeyboard.Open(info.title, TouchScreenKeyboardType.Default,
+            false, false, false, false, "Model name");
+    }
+
+    void UpdateSavedModelRename()
+    {
+        if (_savedModelKeyboard == null)
+            return;
+        switch (_savedModelKeyboard.status)
+        {
+            case TouchScreenKeyboard.Status.Done:
+                string name = _savedModelKeyboard.text.Trim();
+                _savedModelKeyboard = null;
+                if (name.Length == 0)
+                {
+                    ShowMessage("Enter a model name");
+                    if (_savedModelAction != null)
+                        StartSavedModelRename(_savedModelAction);
+                    break;
+                }
+                if (ModelFile.List().Any(info => info.path != _savedModelRenamePath &&
+                                                  string.Equals(info.title, name, System.StringComparison.OrdinalIgnoreCase)))
+                {
+                    ShowMessage($"\"{name}\" already exists. Choose another name");
+                    if (_savedModelAction != null)
+                        StartSavedModelRename(_savedModelAction);
+                    break;
+                }
+                ModelFile.Rename(_savedModelRenamePath, name);
+                ShowSavedModels();
+                break;
+            case TouchScreenKeyboard.Status.Canceled:
+            case TouchScreenKeyboard.Status.LostFocus:
+                _savedModelKeyboard = null;
+                ShowSavedModels();
+                break;
+        }
+    }
+
+    void OnSavedModelDelete(ModelFile.Info info)
+    {
+        if (_savedModelDeletePath == info.path && Time.time < _savedModelDeleteUntil)
+        {
+            ModelFile.Delete(info.path);
+            _savedModelDeletePath = null;
+            ShowSavedModels();
+            return;
+        }
+        _savedModelDeletePath = info.path;
+        _savedModelDeleteUntil = Time.time + 3f;
+        ShowSavedModelActions(info);
     }
 
     // Fix Snapping: the editor for the connection points of the piece in your hand.
@@ -1489,7 +2632,9 @@ public class Sandbox : MonoBehaviour
                 : "Hold the piece to fix in one hand, then click Fix Snapping with the other");
             return;
         }
-        _snapEditor.Open(held.part, held.color);
+        if (!_startMenu.IsOpen)
+            OpenStartMenu();
+        _snapEditor.OpenInStart(held.part, held.color, ShowStartHome);
     }
 
     /// <summary>Builds a saved model from real bricks, sitting in front of you, ready to grab.</summary>
@@ -1540,7 +2685,7 @@ public class Sandbox : MonoBehaviour
             sliceStart = Time.realtimeSinceStartup;
             var fromSet = new List<Brick>(); // parts that came out of the saved set's bin
             int sectionBase = Brick.NewestSection;
-            (Vector3 origin, Quaternion facing) = InFrontOfUser(0f, 0.3f, menuDistance + 0.1f);
+            (Vector3 origin, Quaternion facing) = InHomeFrame(0f, 0.3f, menuDistance + 0.1f);
 
             int missing = 0;
             var bonds = new Dictionary<int, List<Brick>>();
@@ -1783,12 +2928,26 @@ public class Sandbox : MonoBehaviour
         if (_message != null)
             Destroy(_message);
 
+        // One line keeps the original size; more lines get a wider box (the log path line would otherwise be
+        // shrunk into illegibility) and a taller one, and stay up longer so they can be read.
+        int lines = 1;
+        foreach (char c in text ?? "")
+        {
+            if (c == '\n')
+                lines++;
+        }
+        bool single = lines == 1;
+        float textHeight = 0.02f * lines;
+        float boxWidth = single ? 0.28f : 0.7f;
+        float textWidth = single ? 0.26f : 0.68f;
+        float boxHeight = single ? 0.035f : textHeight + 0.015f;
+
         _message = new GameObject("Message");
         (Vector3 position, Quaternion rotation) = InFrontOfUser(0f, -0.12f, 0.6f);
         _message.transform.SetPositionAndRotation(position, rotation);
-        MenuStyle.CreateBox(_message.transform, "Background", new Vector3(0f, 0f, 0.002f), new Vector3(0.28f, 0.035f, 0.004f), MenuStyle.Panel);
-        MenuStyle.CreateText(_message.transform, text, new Vector3(0f, 0f, -0.001f), new Vector2(0.26f, 0.02f));
-        Destroy(_message, 2.5f);
+        MenuStyle.CreateBox(_message.transform, "Background", new Vector3(0f, 0f, 0.002f), new Vector3(boxWidth, boxHeight, 0.004f), MenuStyle.Panel);
+        MenuStyle.CreateText(_message.transform, text, new Vector3(0f, 0f, -0.001f), new Vector2(textWidth, textHeight));
+        Destroy(_message, single ? 2.5f : 5f);
     }
 
     // ---------- Duplicate ----------
@@ -1815,7 +2974,8 @@ public class Sandbox : MonoBehaviour
                 Transform t = member.transform; // carried bricks are children of the held one
                 copies.Add(CloneBrick(member, copy.transform.TransformPoint(t.localPosition), copy.transform.rotation * t.localRotation));
             }
-            UndoHistory.RecordSpawn(copies); // undo removes the copy
+            UndoHistory.RecordSpawn(copies, // undo removes the copy
+                copies.Count == 1 ? "copying 1 part" : $"copying {copies.Count} parts");
 
             // The copy holds together like the original, including parts that don't connect by studs.
             if (copies.Count > 1)

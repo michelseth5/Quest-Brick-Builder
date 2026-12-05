@@ -17,6 +17,7 @@ public class InstructionBook : MonoBehaviour
     const int RenderWidth = 1024;          // pixels across each cached page image
     const float DefaultPageHeight = 0.26f; // meters
     const float ControlsHeight = 0.024f;
+    const float ControlBarWidth = 0.6f;
     const int KeepAround = 3;              // page images kept in memory either side of the open page
 
     public static string Folder => Path.Combine(Application.persistentDataPath, "Instructions");
@@ -31,9 +32,12 @@ public class InstructionBook : MonoBehaviour
     MeshRenderer _left;
     MeshRenderer _right;
     Transform _controls;
-    TextMeshPro _pageLabel;
-    TextMeshPro _bookLabel;
+    TMP_Text _pageLabel;
+    TMP_Text _bookLabel;
     TextMeshPro _message;
+    HorizonPanelOverlay _controlBar;
+    HorizonPanelOverlay _chooserBar;
+    Transform _chooserBarRoot;
 
     SetData _set;
     List<string> _booklets = new List<string>();
@@ -43,6 +47,7 @@ public class InstructionBook : MonoBehaviour
     bool _showingTwo;
     float _pageHeight = DefaultPageHeight;
     int _quarterTurns;
+    float _contentLeft, _contentRight;
 
     Transform _chooser;
     bool _choosing;
@@ -56,6 +61,11 @@ public class InstructionBook : MonoBehaviour
     bool _rendering;
 
     public bool IsOpen => _root != null && _root.gameObject.activeSelf;
+
+    /// <summary>The widest part of the book, used to hinge it in the left slot.</summary>
+    public float Width => Mathf.Max(ControlBarWidth,
+                                    Mathf.Max(Mathf.Abs(_contentRight - _contentLeft) + 0.012f,
+                                              _pageHeight * 1.5f + 0.004f));
 
     public void Init(Sandbox sandbox, Material pageMaterial)
     {
@@ -86,7 +96,7 @@ public class InstructionBook : MonoBehaviour
 
         if (!IsOpen)
         {
-            (Vector3 position, Quaternion rotation) = _sandbox.InFrontOfUser(0.35f, -0.08f, 0.55f);
+            (Vector3 position, Quaternion rotation) = _sandbox.PanelSlot(false, Width, 0.08f);
             _handle.SetPositionAndRotation(position - rotation * HandleToRoot(), rotation);
             _root.gameObject.SetActive(true);
             _handle.gameObject.SetActive(true);
@@ -185,7 +195,7 @@ public class InstructionBook : MonoBehaviour
 
         if (_booklets.Count == 0)
         {
-            ShowMessage("No instructions yet.\n\nDownload the set's PDF in the Quest browser,\nthen press \"Add PDF\" and pick it from Downloads.");
+            ShowMessage("No instructions yet.\n\nDownload the set's PDF in the Quest browser,\nthen press \"Open PDF\" and pick it from Downloads.");
             return;
         }
 
@@ -217,13 +227,15 @@ public class InstructionBook : MonoBehaviour
         return Path.Combine(Folder, $"{_set.setNumber} booklet {next}.pdf");
     }
 
-    // "Add PDF": lists the PDFs in the Downloads folder right in the book, so nothing else opens.
+    // "Open PDF": lists the PDFs in the Downloads folder right in the book, so nothing else opens.
     void ShowDownloads(int page)
     {
         if (_set == null)
             return;
         _choosing = true;
         _chooserPage = page;
+        if (_chooserBarRoot != null)
+            _chooserBarRoot.gameObject.SetActive(true);
         ClearChooser();
         ShowMessage(null);
 
@@ -236,7 +248,7 @@ public class InstructionBook : MonoBehaviour
                         "Press Allow Access, switch on \"Allow access to manage all files\", then come back.", top - 0.04f, 0.07f);
             ChooserButton("Allow Access", top - 0.1f, buttonSize, RequestFileAccess);
             ChooserButton("Use File Picker Instead", top - 0.13f, buttonSize, AddPdfWithPicker);
-            ChooserButton("Cancel", top - 0.16f, buttonSize, CloseChooser);
+            ChooserButton("Cancel", top - 0.16f, buttonSize, CloseChooser, 0f, HorizonButtonStyle.Destructive);
             Layout();
             return;
         }
@@ -251,15 +263,16 @@ public class InstructionBook : MonoBehaviour
         {
             string path = pdf.FullName;
             string label = $"{Path.GetFileNameWithoutExtension(pdf.Name)}  <size=70%><color=#AAB>{pdf.Length / 1048576f:0.0} MB · {pdf.LastWriteTime:MMM d}</color></size>";
-            MenuButton button = ChooserButton(label, y, buttonSize, () => ImportFromDownloads(path));
+            IMenuButtonView button = ChooserButton(label, y, buttonSize, () => ImportFromDownloads(path));
             FileInfo file = pdf;
             button.HoverChanged += pointing => { if (pointing) ShowPreview(file); };
             y -= buttonSize.y + 0.005f;
         }
 
         if (pageCount > 1)
-            MenuStyle.AddPagingRow(_chooser, -_pageHeight * 0.5f + 0.045f, buttonSize.x, _chooserPage, pageCount, ShowDownloads);
-        ChooserButton("Cancel", -_pageHeight * 0.5f + 0.018f, new Vector2(0.08f, 0.02f), CloseChooser);
+            ChooserPaging(-_pageHeight * 0.5f + 0.045f, buttonSize.x, _chooserPage, pageCount);
+        ChooserButton("Cancel", -_pageHeight * 0.5f + 0.018f, new Vector2(0.08f, 0.02f), CloseChooser,
+                      0f, HorizonButtonStyle.Destructive);
         Layout();
     }
 
@@ -299,6 +312,8 @@ public class InstructionBook : MonoBehaviour
         _choosing = false;
         HidePreview();
         ClearChooser();
+        if (_chooserBarRoot != null)
+            _chooserBarRoot.gameObject.SetActive(false);
         if (_booklets.Count == 0)
             OpenBooklet(0); // shows the "how to add" message again
         Layout();
@@ -306,19 +321,60 @@ public class InstructionBook : MonoBehaviour
 
     void ClearChooser()
     {
+        if (_chooserBar != null)
+        {
+            foreach (Transform child in _chooserBar.Content)
+                Destroy(child.gameObject);
+            return;
+        }
         foreach (Transform child in _chooser)
             Destroy(child.gameObject);
     }
 
-    void ChooserText(string text, float y, float height) =>
+    void ChooserText(string text, float y, float height)
+    {
+        if (_chooserBar != null)
+        {
+            _chooserBar.AddText("Text", text, new Vector2(0f, y), new Vector2(ChooserWidth - 0.03f, height),
+                                24f, TextAlignmentOptions.Center, MenuStyle.Text);
+            return;
+        }
         MenuStyle.CreateText(_chooser, text, new Vector3(0f, y, 0f), new Vector2(ChooserWidth - 0.03f, height)).color =
             new Color(0.15f, 0.15f, 0.2f);
+    }
 
-    MenuButton ChooserButton(string label, float y, Vector2 size, System.Action onClick)
+    IMenuButtonView ChooserButton(string label, float y, Vector2 size, System.Action onClick,
+                                  float x = 0f, HorizonButtonStyle style = HorizonButtonStyle.Secondary)
     {
-        MenuButton button = MenuButton.Create(_chooser, label, new Vector3(0f, y, 0f), size, MenuStyle.Button, label);
-        button.Clicked += onClick;
+        IMenuButtonView button;
+        if (_chooserBar != null)
+            button = HorizonButton.Create(_chooserBar.Content, _chooserBar, style, label,
+                                          new Vector3(x, y, 0f), size, label);
+        else
+            button = MenuButton.Create(_chooser, label, new Vector3(x, y, 0f), size,
+                style == HorizonButtonStyle.Destructive ? MenuStyle.Close : MenuStyle.Button, label);
+        if (button != null)
+            button.Clicked += onClick;
         return button;
+    }
+
+    void ChooserPaging(float y, float width, int page, int pageCount)
+    {
+        if (_chooserBar == null)
+        {
+            MenuStyle.AddPagingRow(_chooser, y, width, page, pageCount, ShowDownloads);
+            return;
+        }
+
+        _chooserBar.AddText("Page", $"{page + 1} / {pageCount}", new Vector2(0f, y), new Vector2(0.05f, 0.012f),
+                            18f, TextAlignmentOptions.Center, MenuStyle.Muted);
+        const float buttonWidth = 0.035f, height = 0.02f;
+        if (page > 0)
+            ChooserButton("<", y, new Vector2(buttonWidth, height), () => ShowDownloads(page - 1),
+                          -width * 0.5f + buttonWidth * 0.5f);
+        if (page < pageCount - 1)
+            ChooserButton(">", y, new Vector2(buttonWidth, height), () => ShowDownloads(page + 1),
+                          width * 0.5f - buttonWidth * 0.5f);
     }
 
     // ---------- First-page previews in the Downloads list ----------
@@ -661,8 +717,14 @@ public class InstructionBook : MonoBehaviour
             SetPage(_left, null, ChooserWidth, 0f);
             _left.gameObject.SetActive(true);
             _right.gameObject.SetActive(false);
+            SetPagePointing(_left, false);
             _pages.localRotation = Quaternion.identity;
             _controls.localPosition = new Vector3(0f, -_pageHeight * 0.5f - ControlsHeight, 0f);
+            if (_chooserBar != null)
+            {
+                _chooserBar.Resize(new Vector2(ChooserWidth, _pageHeight));
+                _chooserBarRoot.localPosition = new Vector3(0f, 0f, -0.006f);
+            }
             return;
         }
 
@@ -676,6 +738,8 @@ public class InstructionBook : MonoBehaviour
                 _showingTwo ? (rightWidth + gutter) * 0.5f : 0f);
         _left.gameObject.SetActive(true); // a blank page backs the message when there's no PDF
         _right.gameObject.SetActive(_showingTwo);
+        SetPagePointing(_left, true);
+        SetPagePointing(_right, true);
 
         _pages.localRotation = Quaternion.Euler(0f, 0f, -90f * _quarterTurns);
 
@@ -708,6 +772,16 @@ public class InstructionBook : MonoBehaviour
         page.material.color = texture != null ? Color.white : new Color(0.85f, 0.85f, 0.85f);
     }
 
+    // The blank page must not eat the ray while the PDF chooser is in front of it.
+    static void SetPagePointing(MeshRenderer page, bool enabled)
+    {
+        if (page == null)
+            return;
+        Collider collider = page.GetComponent<Collider>();
+        if (collider != null)
+            collider.enabled = enabled;
+    }
+
     void ShowMessage(string text)
     {
         _message.gameObject.SetActive(!string.IsNullOrEmpty(text));
@@ -738,26 +812,65 @@ public class InstructionBook : MonoBehaviour
         _preview.transform.SetParent(_root, false);
         _preview.gameObject.SetActive(false);
 
-        // Controls under the pages.
+        // Controls under the pages, on the same UI Set backplate/buttons as the other menus.
         _controls = new GameObject("Controls").transform;
         _controls.SetParent(_root, false);
+        var controlBarRoot = new GameObject("Controls Bar").transform;
+        controlBarRoot.SetParent(_controls, false);
+        _controlBar = HorizonPanelOverlay.AttachBar(controlBarRoot.gameObject,
+                                                    new Vector2(ControlBarWidth, ControlsHeight + 0.02f));
+
         float x = -0.285f;
+        float controlsLeft = x;
         AddButton("First", "|<", 0.03f, ref x, () => ShowPage(0));
         AddButton("Back", "<", 0.04f, ref x, () => Turn(-1));
-        _pageLabel = MenuStyle.CreateText(_controls, "", new Vector3(x + 0.055f, 0f, -0.001f), new Vector2(0.1f, 0.012f));
+        _pageLabel = AddControlText("Pages", "", new Vector3(x + 0.055f, 0f, 0f),
+                                    new Vector2(0.1f, 0.012f), 22f);
         x += 0.11f;
         AddButton("Next", ">", 0.04f, ref x, () => Turn(1));
         AddButton("Booklet", "Book", 0.045f, ref x, () => { if (_booklets.Count > 1) OpenBooklet((_booklet + 1) % _booklets.Count); });
-        _bookLabel = MenuStyle.CreateText(_controls, "", new Vector3(x - 0.0225f, -0.018f, -0.001f), new Vector2(0.05f, 0.008f));
+        _bookLabel = AddControlText("Booklet", "", new Vector3(x - 0.0225f, -0.018f, 0f),
+                                    new Vector2(0.05f, 0.008f), 13f);
         AddButton("Earlier", "Move Earlier", 0.066f, ref x, MoveBookletEarlier);
-        AddButton("Add", "Add PDF", 0.06f, ref x, () => ShowDownloads(0));
+        AddButton("Add", "Open PDF", 0.06f, ref x, () => ShowDownloads(0));
         AddButton("Turn", "Rotate", 0.05f, ref x, () => { _quarterTurns = (_quarterTurns + 1) % 4; Layout(); });
         AddButton("Smaller", "-", 0.03f, ref x, () => { _pageHeight = Mathf.Max(0.12f, _pageHeight - 0.03f); Layout(); });
         AddButton("Bigger", "+", 0.03f, ref x, () => { _pageHeight = Mathf.Min(0.6f, _pageHeight + 0.03f); Layout(); });
-        AddButton("Close", "X", 0.03f, ref x, Close);
+        AddButton("Close", "X", 0.03f, ref x, Close, MenuStyle.Close);
+        _contentLeft = controlsLeft;
+        _contentRight = x - 0.004f;
+        if (_controlBar == null)
+            CreateControlsBackground(controlsLeft, x - 0.004f);
+
+        // The PDF chooser gets a matching UI Set surface; it is only shown while choosing.
+        _chooserBarRoot = new GameObject("Chooser Bar").transform;
+        _chooserBarRoot.SetParent(_chooser, false);
+        _chooserBarRoot.gameObject.SetActive(false);
+        _chooserBar = HorizonPanelOverlay.AttachBar(_chooserBarRoot.gameObject, new Vector2(ChooserWidth, _pageHeight));
 
         _handle = _sandbox.CreateHandle();
         Layout();
+    }
+
+    TMP_Text AddControlText(string name, string text, Vector3 localPosition, Vector2 size, float fontSize)
+    {
+        // Keep these on the mesh text path: the labels predate the UI Set bar and are the
+        // reliable way to show “Page 3 of 12” between the Canvas buttons.
+        TextMeshPro label = MenuStyle.CreateText(_controls, text, localPosition + new Vector3(0f, 0f, -0.001f), size);
+        label.text = text;
+        return label;
+    }
+
+    // A dark backing panel behind the floating control buttons, like the menu panels.
+    void CreateControlsBackground(float left, float right)
+    {
+        const float padding = 0.006f;
+        float width = right - left + padding * 2f;
+        float height = ControlsHeight + 0.02f;
+        MeshRenderer bar = MenuStyle.CreateRoundedSlab(_controls, "Controls Background",
+            new Vector3((left + right) * 0.5f, 0f, 0.0025f),
+            new Vector2(width, height), 0.0015f, 0.004f, MenuStyle.Panel);
+        MenuPanelSurface.AddTo(bar.gameObject, width, height, 0.004f);
     }
 
     MeshRenderer CreatePage(string name)
@@ -769,14 +882,27 @@ public class InstructionBook : MonoBehaviour
         renderer.material = new Material(_pageMaterial);
         if (renderer.material.HasProperty("_Smoothness"))
             renderer.material.SetFloat("_Smoothness", 0f); // matte paper, no shine
+        // Keeps the ray visible over the page without making the PDF clickable.
+        MenuPanelSurface.AddTo(page, 1f, 1f, 0.001f);
         return renderer;
     }
 
-    void AddButton(string name, string label, float width, ref float x, System.Action onClick)
+    void AddButton(string name, string label, float width, ref float x, System.Action onClick, Color? color = null)
     {
-        MenuButton button = MenuButton.Create(_controls, name, new Vector3(x + width * 0.5f, 0f, 0f),
-                                              new Vector2(width, ControlsHeight * 0.9f), MenuStyle.Button, label);
-        button.Clicked += onClick;
+        Vector3 position = new Vector3(x + width * 0.5f, 0f, 0f);
+        Vector2 size = new Vector2(width, ControlsHeight * 0.9f);
+        IMenuButtonView button;
+        if (_controlBar != null)
+        {
+            HorizonButtonStyle style = color.HasValue ? HorizonButtonStyle.Destructive : HorizonButtonStyle.Secondary;
+            button = HorizonButton.Create(_controlBar.Content, _controlBar, style, name, position, size, label);
+        }
+        else
+        {
+            button = MenuButton.Create(_controls, name, position, size, color ?? MenuStyle.Button, label);
+        }
+        if (button != null)
+            button.Clicked += onClick;
         x += width + 0.004f;
     }
 

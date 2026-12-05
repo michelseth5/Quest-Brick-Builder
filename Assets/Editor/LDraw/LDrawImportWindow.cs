@@ -7,6 +7,15 @@ using LDrawImport;
 using UnityEditor;
 using UnityEngine;
 
+/// <summary>What happened to one part id during <see cref="LDrawImportWindow.ImportParts"/>.</summary>
+public sealed class ImportPartResult
+{
+    public string Id;
+    public string Description;
+    public string Error;   // parse exception message; null when the part built
+    public List<string> MissingFiles = new List<string>();
+}
+
 /// <summary>
 /// Tools > LDraw Part Importer. Converts LDraw parts into Unity meshes plus BrickPartData assets,
 /// and adds them to the part catalog the brick tray uses.
@@ -22,7 +31,8 @@ public class LDrawImportWindow : EditorWindow
         "3020 3022 3023b 3024 3710 3031\n" +          // plates
         "3039 3040b 3062b\n" +                       // slopes, round
         "3068b 3069b\n" +                            // tiles
-        "3811";                                      // 32 x 32 baseplate
+        "3811\n" +                                   // 32 x 32 baseplate
+        "3818 3819 3820";                            // minifig arms and hands
 
     const string ColorTablePath = "Assets/Resources/" + LDrawColors.ResourceName + ".asset";
 
@@ -102,7 +112,8 @@ public class LDrawImportWindow : EditorWindow
     }
 
     /// <summary>Imports (or re-imports) LDraw parts into the catalog. Returns a log of what happened.</summary>
-    public static string ImportParts(string libraryRoot, IList<string> partIds, string heading)
+    public static string ImportParts(string libraryRoot, IList<string> partIds, string heading,
+                                     List<ImportPartResult> results = null)
     {
         // Connection data: the LDCad shadow library (LDraw/shadow) plus our own additions (Connections/).
         var parser = new LDrawParser(libraryRoot) { ExtraShadowRoot = Path.Combine(ProjectRoot, "Connections") };
@@ -132,6 +143,7 @@ public class LDrawImportWindow : EditorWindow
                 catch (Exception e)
                 {
                     log.AppendLine($"✗ {id}: {e.Message}");
+                    results?.Add(new ImportPartResult { Id = id, Error = e.Message });
                     continue;
                 }
 
@@ -156,6 +168,13 @@ public class LDrawImportWindow : EditorWindow
                 if (data.MissingFiles.Count > 0)
                     log.Append($" (missing: {string.Join(", ", data.MissingFiles)})");
                 log.AppendLine();
+
+                if (results != null)
+                {
+                    var result = new ImportPartResult { Id = id, Description = data.Description };
+                    result.MissingFiles.AddRange(data.MissingFiles);
+                    results.Add(result);
+                }
             }
         }
         finally

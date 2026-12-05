@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using LDrawImport;
 using UnityEngine;
 
 /// <summary>
@@ -15,8 +16,10 @@ public class SetDownloadMenu : MonoBehaviour
 
     Sandbox _sandbox;
 
-    // Typing: the game's own keyboard (the Quest's system keyboard didn't open from these screens).
-    VirtualKeyboard _keyboard;
+    // Typing: the stock Quest keyboard.
+    TouchScreenKeyboard _textKeyboard;
+    Action<string> _textDone;
+    string _textTitle;
 
     // What's going on: a download or a set being added (one at a time).
     bool _busy;
@@ -30,6 +33,7 @@ public class SetDownloadMenu : MonoBehaviour
     readonly Dictionary<string, string> _instructions = new Dictionary<string, string>();
     string _armed;           // the set waiting for a second click to add it
     float _armedUntil;
+    System.Action _back;
 
     // Which start menu screen is ours (see Sandbox.StartMenuVersion), so finished work only redraws the menu
     // while it's still showing one of these screens, not one the player has gone on to since.
@@ -41,8 +45,6 @@ public class SetDownloadMenu : MonoBehaviour
     public void Init(Sandbox sandbox)
     {
         _sandbox = sandbox;
-        _keyboard = gameObject.AddComponent<VirtualKeyboard>();
-        _keyboard.Init(sandbox);
     }
 
     void Fill(string subtitle, List<(string, Action)> buttons, bool results = false)
@@ -53,23 +55,24 @@ public class SetDownloadMenu : MonoBehaviour
     }
 
     /// <summary>Opens the right screen for where things are: key, library, search, or results.</summary>
-    public void Show()
+    public void Show(System.Action back = null)
     {
+        _back = back ?? _sandbox.ShowStartHome;
         if (_busy)
         {
-            Fill(_status, new List<(string, Action)> { ("Back", _sandbox.ShowStartHome) });
+            Fill(_status, new List<(string, Action)> { ("Back", _back) });
             return;
         }
         if (!SetDownloader.HasKey)
         {
             Fill("First, your Rebrickable API key (free at rebrickable.com/api)",
-                new List<(string, Action)> { ("Enter Your Rebrickable Key", () => AskKey(Show)), ("Back", _sandbox.ShowStartHome) });
+                new List<(string, Action)> { ("Enter Your Rebrickable Key", () => AskKey(() => Show())), ("Back", _back) });
             return;
         }
         if (!SetDownloader.HasLibrary)
         {
             Fill($"Sets are made from the LDraw parts library: a one-time download of about {SetDownloader.LibraryMegabytes:0} MB",
-                new List<(string, Action)> { ("Download the Parts Library", DownloadLibrary), ("Back", _sandbox.ShowStartHome) });
+                new List<(string, Action)> { ("Download the Parts Library", DownloadLibrary), ("Back", _back) });
             return;
         }
         if (_results != null)
@@ -78,7 +81,7 @@ public class SetDownloadMenu : MonoBehaviour
             return;
         }
         Fill("Search Rebrickable by name or set number",
-            new List<(string, Action)> { ("Search Sets", AskSearch), ("Back", _sandbox.ShowStartHome) });
+            new List<(string, Action)> { ("Search Sets", AskSearch), ("Back", _back) });
     }
 
     // ---------- Typing ----------
@@ -86,9 +89,15 @@ public class SetDownloadMenu : MonoBehaviour
     /// <summary>Asks for the Rebrickable key, then goes to `after`.</summary>
     public void AskKey(Action after)
     {
-        Type("", "Rebrickable API key", key =>
+        Type("", "Rebrickable API key", key => ShowKeyConfirm(key, after));
+    }
+
+    void ShowKeyConfirm(string key, Action after)
+    {
+        var buttons = new List<(string, Action)>();
+        if (key.Length > 0)
         {
-            if (key.Length > 0)
+            buttons.Add(("Save Key", () =>
             {
                 try
                 {
@@ -99,24 +108,54 @@ public class SetDownloadMenu : MonoBehaviour
                 {
                     _sandbox.ShowMessage("Couldn't save the key: " + e.Message);
                 }
-            }
-            after();
-        });
+                after();
+            }));
+        }
+        buttons.Add(("Change", () => Type("", "Rebrickable API key", typed => ShowKeyConfirm(typed, after))));
+        buttons.Add(("Cancel", after));
+        Fill("Save this Rebrickable API key?", buttons);
     }
 
-    void AskSearch()
+    void AskSearch() => PromptSearch(_query);
+
+    void PromptSearch(string initial)
     {
-        Type(_query, "Set name or number", query =>
+        Type(initial, "Set name or number", query =>
         {
-            if (query.Length == 0)
-                return;
-            _query = query;
-            _page = 1;
-            StartCoroutine(Searching());
+            if (query.Length > 0)
+                ShowSearchConfirm(query);
         });
     }
 
-    void Type(string text, string title, Action<string> typed) => _keyboard.Open(title, text, typed);
+    void ShowSearchConfirm(string query)
+    {
+        var buttons = new List<(string, Action)>
+        {
+            ("Search", () =>
+            {
+                _query = query;
+                _page = 1;
+                StartCoroutine(Searching());
+            }),
+            ("Change", () => PromptSearch(query)),
+            ("Cancel", () => Show(_back)),
+        };
+        Fill($"Search for \"{query}\"?", buttons);
+    }
+
+    void Type(string text, string title, Action<string> typed)
+    {
+        _textDone = typed;
+        _textTitle = title;
+        _textKeyboard = TouchScreenKeyboard.Open(text ?? "", TouchScreenKeyboardType.Default,
+            false, false, false, false, title);
+        if (_textKeyboard == null)
+        {
+            _sandbox.ShowMessage("The Quest keyboard couldn't open");
+            _textDone = null;
+            _textTitle = null;
+        }
+    }
 
     void Update()
     {
@@ -126,6 +165,28 @@ public class SetDownloadMenu : MonoBehaviour
             _armed = null;
             if (OnOurScreen && _resultsShown)
                 ShowResults();
+        }
+
+        if (_textKeyboard == null)
+            return;
+        _sandbox.SetStartSubtitle($"{_textTitle}: {_textKeyboard.text}");
+        switch (_textKeyboard.status)
+        {
+            case TouchScreenKeyboard.Status.Done:
+                string typed = _textKeyboard.text ?? "";
+                Action<string> done = _textDone;
+                _textKeyboard = null;
+                _textDone = null;
+                _textTitle = null;
+                done?.Invoke(typed);
+                break;
+            case TouchScreenKeyboard.Status.Canceled:
+            case TouchScreenKeyboard.Status.LostFocus:
+                _textKeyboard = null;
+                _textDone = null;
+                _textTitle = null;
+                Show(_back);
+                break;
         }
     }
 
@@ -142,7 +203,7 @@ public class SetDownloadMenu : MonoBehaviour
 
     IEnumerator Searching()
     {
-        Fill($"Searching for \"{_query}\"…", new List<(string, Action)> { ("Back", _sandbox.ShowStartHome) });
+        Fill($"Searching for \"{_query}\"…", new List<(string, Action)> { ("Back", _back) });
         SetDownloader.SetSearchResponse found = null;
         string error = null;
         yield return SetDownloader.Search(_query, _page, PageSize, r => found = r, e => error = e);
@@ -152,7 +213,7 @@ public class SetDownloadMenu : MonoBehaviour
             _results = null;
             if (stillShowing)
                 Fill(error == "Not found." ? $"Nothing found for \"{_query}\"" : error,
-                     new List<(string, Action)> { ("Search Again", AskSearch), ("Back", _sandbox.ShowStartHome) });
+                     new List<(string, Action)> { ("Search Again", AskSearch), ("Back", _back) });
             yield break;
         }
         _results = found;
@@ -193,7 +254,7 @@ public class SetDownloadMenu : MonoBehaviour
         if (!string.IsNullOrEmpty(_results.next))
             buttons.Add(("More Results", () => { _page++; StartCoroutine(Searching()); }));
         buttons.Add(("New Search", AskSearch));
-        buttons.Add(("Back", _sandbox.ShowStartHome));
+        buttons.Add(("Back", _back));
 
         int first = (_page - 1) * PageSize + 1;
         string subtitle = sets.Length == 0
@@ -225,9 +286,16 @@ public class SetDownloadMenu : MonoBehaviour
         if (omrUrl == null)
             yield return SetDownloader.FindInstructions(set.set_num, u => omrUrl = u ?? "");
         string summary = null;
+        ImportReport report = null;
         yield return Run(SetDownloader.AddSet(set, omrUrl.Length > 0 ? omrUrl : null, _sandbox.HasPart, Progress,
-                                              s => summary = s, Failed),
-            () => _sandbox.ShowMessage(summary + ". Find it under Build a Set or Build It Yourself"));
+                                              (s, r) => { summary = s; report = r; }, Failed),
+            () =>
+            {
+                string message = summary + ". Find it under Build a Set";
+                if (report != null && report.Issues.Count > 0)
+                    message += "\nDetails: " + ImportErrorLog.LogPath;
+                _sandbox.ShowMessage(message);
+            });
     }
 
     // ---------- Long jobs ----------

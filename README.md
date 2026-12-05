@@ -46,7 +46,15 @@ Then:
 
 1. Clone this repository and open the folder in Unity Hub (**Add > Add project from disk**).
 2. Open `Assets/Scenes/SampleScene`.
-3. Plug in the Quest, then **File > Build Profiles**, pick **Meta Quest**, and **Build And Run**.
+3. Plug in the Quest, then **File > Build Profiles**, pick **Meta Quest**, and **Build** (use **Build And Run**
+   only if the Quest is connected to this machine).
+
+If the Quest is connected to another machine, build the APK here, copy `Builds/QuestBrickBuilder.apk` there,
+and install it with `adb install -r` or SideQuest. The other machine does not need Unity.
+
+The committed **Meta Quest** build profile expects `Secrets/questbrickbuilder.keystore`, which is not in the
+repository. For local testing the setup script can create a debug keystore at that path; a debug-signed build
+cannot install over the release-signed app, so uninstall the release copy first (or supply the original key).
 
 The parts already imported are in `Assets/LDrawParts`, so that's all you need to play. To import more parts in
 the editor (**Tools > LDraw Part Importer**, **Tools > Set Finder**), also set up:
@@ -63,7 +71,9 @@ the editor (**Tools > LDraw Part Importer**, **Tools > Set Finder**), also set u
 - **Trigger**: pick up one piece. **Grip**: pick up the whole model.
 - **Thumbstick**: turn what you're holding a quarter turn.
 - **Y**: parts menu (and Save, Load, Fix Snapping). **B**: colors. **A**: duplicate what you're holding.
-- **X**: lock the model you're holding or touching (again to unlock the newest pieces).
+- **X**: lock the model you're holding or touching (again to unlock the newest pieces). Pointing at a locked
+  piece, hold X to preview one piece: release unlocks just that piece, release off-target cancels. Put a locked
+  body down first.
 - **Left thumbstick click**: undo. **Menu button**: start menu (sets, settings).
 
 ## License

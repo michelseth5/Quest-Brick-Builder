@@ -40,6 +40,7 @@ public class SetFinderWindow : EditorWindow
     bool _busy;
     string _status = "";
     string _log = "";
+    string _logPath = "";
     Vector2 _scroll;
     Vector2 _logScroll;
 
@@ -99,6 +100,8 @@ public class SetFinderWindow : EditorWindow
         _logScroll = EditorGUILayout.BeginScrollView(_logScroll, GUILayout.MinHeight(120));
         EditorGUILayout.LabelField(_log, EditorStyles.wordWrappedLabel);
         EditorGUILayout.EndScrollView();
+        if (!string.IsNullOrEmpty(_logPath))
+            EditorGUILayout.SelectableLabel(_logPath, EditorStyles.miniLabel, GUILayout.Height(18));
     }
 
     void DrawResult(Result result)
@@ -201,13 +204,17 @@ public class SetFinderWindow : EditorWindow
         }
 
         _busy = true;
+        _logPath = "";
         var log = new StringBuilder($"Adding {set.set_num} {set.name}\n\n");
         try
         {
             // 1. Parts list from Rebrickable (all pages, minifigure parts included, spares left out).
             _status = "Getting the parts list from Rebrickable...";
             Repaint();
-            List<SetData.InventoryItem> inventory = await FetchInventory(set.set_num, libraryRoot, log);
+            FetchedInventory fetched = await FetchInventory(set.set_num, libraryRoot, log);
+            List<SetData.InventoryItem> inventory = fetched.Inventory;
+            ImportReport report = fetched.Report;
+            report.SetTitle = set.name;
             log.AppendLine($"Parts list: {inventory.Sum(i => i.quantity)} parts in {inventory.Count} part/color combinations.");
 
             // 2. Step-by-step instructions from the OMR, if they exist.
@@ -229,7 +236,8 @@ public class SetFinderWindow : EditorWindow
             if (modelFile != null)
                 partIds.AddRange(LDrawParser.ListModelParts(modelFile));
             partIds = partIds.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-            string importLog = LDrawImportWindow.ImportParts(libraryRoot, partIds, null);
+            var results = new List<ImportPartResult>();
+            string importLog = LDrawImportWindow.ImportParts(libraryRoot, partIds, null, results);
             int failed = importLog.Split('\n').Count(line => line.StartsWith("✗"));
             log.AppendLine($"Parts imported: {partIds.Count - failed} of {partIds.Count}.");
             if (failed > 0)
@@ -238,6 +246,18 @@ public class SetFinderWindow : EditorWindow
                 foreach (string line in importLog.Split('\n').Where(l => l.StartsWith("✗")))
                     log.AppendLine("   " + line.Trim());
             }
+
+            // Record parse failures and missing sub-files against the inventory rows that asked for them.
+            foreach (ImportPartResult part in results)
+            {
+                if (part.Error != null)
+                    ImportReportBuilder.AddParseFailure(report, fetched.Rows, part.Id, part.Error,
+                                                        fetched.Lookup.Description(part.Id));
+                if (part.MissingFiles.Count > 0)
+                    ImportReportBuilder.AddMissingSubparts(report, fetched.Rows, part.Id, part.Description, part.MissingFiles);
+            }
+            _logPath = ImportErrorLog.Write(report);
+            log.AppendLine($"Import log: {_logPath}");
 
             // 4. Save the set for the game.
             log.AppendLine(LDrawImportWindow.SaveSet(set.set_num, modelFile, set.name, set.year, inventory));
@@ -259,10 +279,21 @@ public class SetFinderWindow : EditorWindow
         }
     }
 
-    static async Task<List<SetData.InventoryItem>> FetchInventory(string setNumber, string libraryRoot, StringBuilder log)
+    sealed class FetchedInventory
+    {
+        public List<SetData.InventoryItem> Inventory;
+        public List<ImportRow> Rows;
+        public ImportReport Report;
+        public PartLookup Lookup;
+    }
+
+    static async Task<FetchedInventory> FetchInventory(string setNumber, string libraryRoot, StringBuilder log)
     {
         var totals = new Dictionary<(string, int), int>();
         var unmapped = new HashSet<string>();
+        var rows = new List<ImportRow>();
+        var lookup = new PartLookup(libraryRoot);
+        ImportReport report = ImportReportBuilder.CreateReport(setNumber, null);
         string url = $"{RebrickableApi}sets/{setNumber}/parts/?page_size=500&inc_part_details=1&inc_color_details=1&inc_minifig_parts=1";
 
         while (url != null)
@@ -274,15 +305,46 @@ public class SetFinderWindow : EditorWindow
                     continue;
 
                 // Rebrickable's part and color numbers differ from LDraw's; use their LDraw cross-references.
-                string partId = PickLDrawPart(entry.part, libraryRoot);
-                int colorCode = entry.color.external_ids?.LDraw?.ext_ids != null && entry.color.external_ids.LDraw.ext_ids.Length > 0
-                    ? entry.color.external_ids.LDraw.ext_ids[0]
-                    : 16;
+                PartMatch match = lookup.Resolve(new PartIdentity(entry.part.part_num, entry.part.name,
+                                                                  entry.part.external_ids?.LDraw,
+                                                                  entry.part.external_ids?.BrickLink));
+                int[] colors = entry.color.external_ids?.LDraw?.ext_ids;
+                bool hasLdrawColor = colors != null && colors.Length > 0;
+                int colorCode = hasLdrawColor ? colors[0] : 16;
+                // The log shows the LDraw code, or the Rebrickable color id when the color has no LDraw code.
+                int reportColorCode = hasLdrawColor ? colorCode : entry.color?.id ?? 9999;
+                string description = match.Kind == PartMatchKind.Exact || match.Id == null
+                    ? null
+                    : lookup.Description(match.Id);
+                var row = new ImportRow(entry.part.part_num, entry.part.name, entry.color.name,
+                                        reportColorCode, entry.quantity, match, description);
+                AssemblyExpansion expansion = MinifigAssemblies.Expand(entry.part.part_num, match.Id, colorCode, entry.quantity);
+                rows.Add(row);
+                ImportReportBuilder.AddRow(report, row,
+                    expansion.Expanded ? expansion.Detail : null,
+                    expansion.Expanded ? expansion.PieceCount : -1);
+                if (match.Kind == PartMatchKind.Missing)
+                    continue;
+
+                string partId = match.Id;
                 if (colorCode == 16)
                     unmapped.Add(entry.color.name);
 
-                var key = (partId.ToLowerInvariant(), colorCode);
-                totals[key] = totals.TryGetValue(key, out int quantity) ? quantity + entry.quantity : entry.quantity;
+                if (expansion.Expanded)
+                {
+                    foreach (ExpandedPart part in expansion.Parts)
+                    {
+                        var partKey = (part.Id.ToLowerInvariant(), part.ColorCode);
+                        totals[partKey] = totals.TryGetValue(partKey, out int existing)
+                            ? existing + part.Quantity
+                            : part.Quantity;
+                    }
+                }
+                else
+                {
+                    var key = (partId.ToLowerInvariant(), colorCode);
+                    totals[key] = totals.TryGetValue(key, out int quantity) ? quantity + entry.quantity : entry.quantity;
+                }
             }
             url = string.IsNullOrEmpty(page.next) ? null : page.next;
             if (url != null)
@@ -292,55 +354,14 @@ public class SetFinderWindow : EditorWindow
         if (unmapped.Count > 0)
             log.AppendLine($"Colors with no LDraw match (shown in the brick's default color): {string.Join(", ", unmapped)}");
 
-        return totals.Select(t => new SetData.InventoryItem { partId = t.Key.Item1, colorCode = t.Key.Item2, quantity = t.Value })
-                     .OrderBy(i => i.partId).ThenBy(i => i.colorCode).ToList();
-    }
-
-    // Rebrickable may list several LDraw numbers for one part, including old ones LDraw has since renamed
-    // ("~Moved to ..."). Prefer a current part that's in the library, so each part is imported once.
-    static string PickLDrawPart(PartInfo part, string libraryRoot)
-    {
-        string[] candidates = part.external_ids?.LDraw != null && part.external_ids.LDraw.Length > 0
-            ? part.external_ids.LDraw
-            : new[] { part.part_num };
-
-        foreach (string id in candidates)
+        return new FetchedInventory
         {
-            string path = LDrawParser.FindPartFile(libraryRoot, id);
-            if (path == null)
-                continue;
-            string firstLine = File.ReadLines(path).FirstOrDefault() ?? "";
-            if (!firstLine.StartsWith("0 ~Moved"))
-                return id;
-        }
-        foreach (string id in candidates)
-        {
-            if (LDrawParser.FindPartFile(libraryRoot, id) != null)
-                return id;
-        }
-
-        // No LDraw version of this exact part: fall back to a plain one rather than leaving a gap.
-        foreach (string id in candidates.Append(part.part_num))
-        {
-            foreach (string fallback in PlainVersions(id))
-            {
-                if (LDrawParser.FindPartFile(libraryRoot, fallback) != null)
-                    return fallback;
-            }
-        }
-        return candidates[0];
-    }
-
-    // Unprinted stand-ins: "3023pr0007" -> "3023"; minifigure leg and torso assemblies -> the standard ones.
-    static IEnumerable<string> PlainVersions(string id)
-    {
-        string withoutPrint = System.Text.RegularExpressions.Regex.Replace(id, "pr\\d+[a-z]?$", "");
-        if (withoutPrint != id)
-            yield return withoutPrint;
-        if (id.StartsWith("970c"))
-            yield return "3815c01"; // hips and legs
-        if (id.StartsWith("973c"))
-            yield return "973";     // torso
+            Inventory = totals.Select(t => new SetData.InventoryItem { partId = t.Key.Item1, colorCode = t.Key.Item2, quantity = t.Value })
+                               .OrderBy(i => i.partId).ThenBy(i => i.colorCode).ToList(),
+            Rows = rows,
+            Report = report,
+            Lookup = lookup,
+        };
     }
 
     // The OMR's license requires crediting each model's author.
@@ -389,8 +410,8 @@ public class SetFinderWindow : EditorWindow
     [Serializable] class InventoryResponse { public string next; public InventoryEntry[] results; }
     [Serializable] class InventoryEntry { public PartInfo part; public ColorInfo color; public int quantity; public bool is_spare; }
     [Serializable] class PartInfo { public string part_num; public string name; public PartIds external_ids; }
-    [Serializable] class PartIds { public string[] LDraw; }
-    [Serializable] class ColorInfo { public string name; public ColorIds external_ids; }
+    [Serializable] class PartIds { public string[] LDraw; public string[] BrickLink; }
+    [Serializable] class ColorInfo { public int id; public string name; public ColorIds external_ids; }
     [Serializable] class ColorIds { public LDrawColorIds LDraw; }
     [Serializable] class LDrawColorIds { public int[] ext_ids; }
 #pragma warning restore 0649

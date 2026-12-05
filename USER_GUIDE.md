@@ -55,7 +55,7 @@ New to the game? Read **First launch**, **Controls** and **Building**, then come
 | **Y** | Parts menu: parts by category, baseplate, trash can, undo, save, load, Fix Snapping, color. |
 | **B** | Color menu. |
 | **A** | Duplicate what you're holding (a copy appears just above it). |
-| **X** | Lock the model you're holding (or touching with the left controller). Press again to unlock the newest pieces. See [Locking](#4-locking-models). |
+| **X** | Lock the model you're holding (or touching with the left controller). Press again to unlock the newest pieces. Point at a locked piece and hold X to unlock just that piece. See [Locking](#4-locking-models). |
 | **Left thumbstick click** | Undo (let go of everything first). |
 | **Menu button** (left controller) | Start menu. |
 
@@ -80,7 +80,8 @@ green = nothing locked, red = all locked, amber = a locked model with some loose
 - **Baseplate:** Y > Get Baseplate. **Trash:** Y > Get Trash Can, then drop pieces into it.
 - **Wrist storage:** let go of a piece (or a model) right next to your **other wrist** and it shrinks onto that
   forearm. Identical items stack with a count (x3). Grab one to take it back out at full size.
-- **Undo:** left thumbstick click, or Y > Undo (let go first).
+- **Undo:** left thumbstick click, or Y > Undo (let go first). It says what it undid, e.g.
+  “Undone: moving 3 bricks”.
 
 ## 4. Locking models
 
@@ -90,8 +91,13 @@ Big models stay fast and solid when they're **locked**: their pieces become one 
   holding it, it locks when you put it down.
 - **X again** (with nothing loose) unlocks the pieces you locked most recently. What comes loose flashes:
   green for a lone piece, yellow for pieces still joined together.
+- **Unlock one piece:** touch the left controller's cue ball (the small ball at the tip) to a locked piece; it
+  turns green. Hold **X** to preview the piece, move the cue ball to choose another, or away from the model to
+  cancel. Release to unlock just that piece. A locked body must be put down first.
 - **Auto-lock** (on by default): pieces you've added to a model lock by themselves a few seconds after you let go.
   A piece on its own stays loose. Change the delay or switch it off in Settings.
+- **Undo** (left thumbstick click) reverses the last lock, unlock, join, or auto-lock pass: the pieces come back
+  exactly as they were.
 - **Locked groups:** two locked models snapped together stay two groups, so you can take them apart again: a
   **trigger** grab takes just the group under your finger; a **grip** takes everything. To make them one, press
   **X** on the model when nothing is loose: "Joined N locked groups into one".
@@ -167,8 +173,10 @@ A finished build becomes one model: grip to carry it all, trigger to pull a piec
 3. **Filters** (top left): switch on **Type** and/or **Color** to get a column of each, and combine them
    (e.g. Plates + Red). With both off, every part shows. Used-up parts disappear.
 4. Trashing a part from the set puts it back in the bin.
-5. **Instructions** (top of the bin) opens the instruction book (see [Instruction PDFs](#10-instruction-pdfs)).
-6. **Finish Model** joins everything you've built from the set into one model.
+5. **Instructions** (next to the set name) opens the instruction book (see [Instruction PDFs](#10-instruction-pdfs)).
+6. **Finish Model** (bottom left) joins everything you've built from the set into one model. Click it twice
+   to confirm; **Undo** reverses it. **Separate Model** next to it breaks the bond so the parts can be moved
+   on their own again.
 7. Lost the bin? Start menu > **Show Parts Bin**. Done? **Stop Building It Yourself**.
 
 ## 10. Instruction PDFs

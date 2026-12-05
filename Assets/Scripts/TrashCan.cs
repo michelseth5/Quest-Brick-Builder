@@ -5,17 +5,16 @@ using UnityEngine;
 /// An open-topped bin. Any brick (or group) let go of inside it is deleted.
 /// Turns red while a held brick is over it. Pivot is at the bottom center.
 /// </summary>
+[DefaultExecutionOrder(1000)] // after Brick's grab/remote-hold update
 public class TrashCan : MonoBehaviour
 {
-    public static readonly Vector3 Size = new Vector3(0.14f, 0.12f, 0.14f);
-    const float WallThickness = 0.006f;
-    const float ExtraHeight = 0.04f; // counts as "inside" a little above the rim too
-
     static readonly List<TrashCan> All = new List<TrashCan>();
-    static readonly Color Normal = new Color(0.30f, 0.32f, 0.35f);
+    static readonly Color Normal = MenuStyle.Handle;
     static readonly Color Warning = new Color(0.80f, 0.15f, 0.15f);
 
     MeshRenderer _renderer;
+    Bounds _bounds;
+    Quaternion _uprightYaw = Quaternion.identity;
     bool _warning;
 
     public static bool Contains(Vector3 worldPoint)
@@ -31,26 +30,19 @@ public class TrashCan : MonoBehaviour
     bool IsInside(Vector3 worldPoint)
     {
         Vector3 local = transform.InverseTransformPoint(worldPoint);
-        return Mathf.Abs(local.x) < Size.x * 0.5f && Mathf.Abs(local.z) < Size.z * 0.5f
-               && local.y > 0f && local.y < Size.y + ExtraHeight;
-    }
-
-    /// <summary>Bottom plus four walls, open at the top.</summary>
-    public static Mesh BuildMesh()
-    {
-        var builder = new MeshBuilder();
-        float hx = Size.x * 0.5f, hz = Size.z * 0.5f, h = Size.y, t = WallThickness;
-        builder.AddBox(new Vector3(-hx, 0f, -hz), new Vector3(hx, t, hz));
-        builder.AddBox(new Vector3(-hx, 0f, -hz), new Vector3(-hx + t, h, hz));
-        builder.AddBox(new Vector3(hx - t, 0f, -hz), new Vector3(hx, h, hz));
-        builder.AddBox(new Vector3(-hx, 0f, -hz), new Vector3(hx, h, -hz + t));
-        builder.AddBox(new Vector3(-hx, 0f, hz - t), new Vector3(hx, h, hz));
-        return builder.ToMesh("Trash Can");
+        float above = _bounds.size.y * 0.3f;
+        return local.x > _bounds.min.x && local.x < _bounds.max.x
+               && local.z > _bounds.min.z && local.z < _bounds.max.z
+               && local.y > _bounds.min.y && local.y < _bounds.max.y + above;
     }
 
     void Awake()
     {
         _renderer = GetComponent<MeshRenderer>();
+        _bounds = _renderer != null ? _renderer.localBounds : new Bounds(Vector3.zero, Vector3.one * 0.1f);
+        Vector3 forward = Vector3.ProjectOnPlane(transform.forward, Vector3.up);
+        if (forward.sqrMagnitude > 1e-4f)
+            _uprightYaw = Quaternion.LookRotation(forward.normalized, Vector3.up);
     }
 
     void OnEnable()
@@ -75,5 +67,14 @@ public class TrashCan : MonoBehaviour
             _warning = warning;
             MenuStyle.Tint(_renderer, warning ? Warning : Normal);
         }
+    }
+
+    void LateUpdate()
+    {
+        // Grabs can tilt it; a rubbish bin should always land and stay upright. Keep its yaw.
+        Vector3 forward = Vector3.ProjectOnPlane(transform.forward, Vector3.up);
+        if (forward.sqrMagnitude > 1e-4f)
+            _uprightYaw = Quaternion.LookRotation(forward.normalized, Vector3.up);
+        transform.rotation = _uprightYaw;
     }
 }

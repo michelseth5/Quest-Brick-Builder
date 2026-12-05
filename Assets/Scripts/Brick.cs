@@ -23,7 +23,6 @@ public class Brick : MonoBehaviour
     const int StudSegments = 16;
 
     static readonly List<Brick> AllBricks = new List<Brick>();
-    static readonly int BaseColorId = Shader.PropertyToID("_BaseColor");
     static readonly Collider[] OverlapResults = new Collider[32];
 
     [Tooltip("An imported LDraw part. When set, its shape and studs are used instead of the simple size below.")]
@@ -62,6 +61,55 @@ public class Brick : MonoBehaviour
     /// which turns it into a normal brick.
     /// </summary>
     public bool IsPreview { get; set; }
+    bool _spawnedFromMenu;
+    int _remoteHoldHand = -1;
+    Quaternion _remoteHoldTurn = Quaternion.identity;
+
+    /// <summary>A ray-taken brick that is following a hand until its trigger/grip comes up.</summary>
+    public bool IsRemoteHeld => _remoteHoldHand >= 0;
+
+    /// <summary>
+    /// The next grab of this brick should be undone as a menu take (not as a move), e.g. a brick
+    /// spawned by a ray take from a parts picker.
+    /// </summary>
+    public void MarkSpawnedFromMenu() => _spawnedFromMenu = true;
+
+    /// <summary>
+    /// Starts carrying this brick without an ISDK grab: it follows the given hand, shows the normal
+    /// snap ghost, and on <see cref="EndRemoteHold"/> uses the same release path as a physical grab.
+    /// </summary>
+    public void BeginRemoteHold(int hand)
+    {
+        if (_remoteHoldHand >= 0)
+            return;
+        _remoteHoldHand = Mathf.Clamp(hand, 0, 1);
+        _remoteHoldTurn = Quaternion.identity; // orientation is kept relative to the controller
+        HeldHand = _remoteHoldHand;
+        if (!Held.Contains(this))
+            Held.Add(this);
+        HideGhosts();
+        _undoStep = UndoHistory.RecordSpawn(new[] { this }, "taking a part from the menu");
+        _spawnedFromMenu = false;
+        FollowRemoteHand();
+        Grabbed?.Invoke(this);
+    }
+
+    public void EndRemoteHold()
+    {
+        if (_remoteHoldHand < 0)
+            return;
+        _remoteHoldHand = -1;
+        ReleaseHeld();
+    }
+
+    void FollowRemoteHand()
+    {
+        // Exactly like the unlock cue ball, mirrored per hand, with the piece 1 cm in front of it.
+        if (!ControllerPointer.TryForward(_remoteHoldHand, 0.01f, out Vector3 center, out Quaternion handRotation))
+            return;
+        Quaternion rotation = handRotation * _remoteHoldTurn;
+        transform.SetPositionAndRotation(center - rotation * _body.center, rotation);
+    }
 
     /// <summary>Raised when a menu preview is grabbed and becomes a real brick, so the menu can replace it.</summary>
     /// The bool is true for a grip (whole-group) grab, false for a trigger (single) grab.
@@ -131,7 +179,9 @@ public class Brick : MonoBehaviour
     // The held brick plus everything it's carrying, each relative to where it should go back to.
     UndoHistory.Step RecordGroupForUndo()
     {
-        UndoHistory.Step step = UndoHistory.RecordMove(new[] { this });
+        int count = 1 + _carried.Count;
+        UndoHistory.Step step = UndoHistory.RecordMove(new[] { this },
+            count == 1 ? "moving 1 brick" : $"moving {count} bricks");
         foreach ((Brick brick, Transform originalParent) in _carried)
             UndoHistory.AddPose(step, brick, originalParent);
         return step;
@@ -228,6 +278,17 @@ public class Brick : MonoBehaviour
     Material _opaqueMaterial;
     PointableElement _grabbable;
     GameObject _ghost;
+
+    // Timing for the grab/move diagnostics (tickets 22 and 24). Only the brick that was grabbed uses these.
+    bool _grabStats;
+    float _grabStatsStart;
+    float _grabStatsFirstFrame;
+    float _grabStatsWorstFrame;
+    int _grabStatsFrames;
+    Vector3 _grabStatsStartPosition;
+    bool _grabStatsMoved;
+    float _grabStatsMovedAt;
+
     readonly List<(Brick brick, Transform originalParent)> _carried = new List<(Brick, Transform)>();
     readonly HashSet<Brick> _carriedSet = new HashSet<Brick>();
     GameObject _groupGhost; // one combined preview for a whole carried group
@@ -256,9 +317,11 @@ public class Brick : MonoBehaviour
 
     void OnDisable()
     {
+        LogCarryStats("disabled");
         AllBricks.Remove(this);
         StopFlash();
         BrickMerger.Unregister(this);
+        _remoteHoldHand = -1;
         Held.Remove(this);
         HideGhosts();
         PutDownStack();
@@ -281,6 +344,8 @@ public class Brick : MonoBehaviour
     // Posing runs after the grab system has moved the grabbed part this frame, and overrides it.
     void LateUpdate()
     {
+        if (_remoteHoldHand >= 0)
+            FollowRemoteHand();
         ApplyPin();
         _articulation?.Apply();
         if (_articulationTail != null)
@@ -288,6 +353,7 @@ public class Brick : MonoBehaviour
             _articulationTail.Apply();
             _articulationTail = null;
         }
+        SampleGrabStats();
     }
 
     void OnDestroy()
@@ -312,20 +378,26 @@ public class Brick : MonoBehaviour
     {
         if (evt.Type == PointerEventType.Select && _grabbable.SelectingPointsCount == 1)
         {
+            ActionLog.Start("grab");
+
             // A locked brick can't be pulled off on its own: any grab takes its whole model. A locked group (a
             // locked body) is different: trigger takes that group alone, off whatever it's attached to.
             bool wholeGroupGrab = BrickGrabInput.IsWholeGroupGrab(evt) || (IsSectionLocked && !IsPreview && !IsLockedBody);
-            bool fromMenu = IsPreview;
+            bool fromMenu = IsPreview || _spawnedFromMenu;
             if (IsPreview)
             {
-                // Taken out of a menu: it's a real brick from now on.
+                // Taken out of a menu: it's a real brick from now on. Preview holders may be
+                // scaled to the 80/60 picker size, so restore the real scale after unparenting.
                 IsPreview = false;
                 transform.SetParent(null, worldPositionStays: true);
+                transform.localScale = Vector3.one;
                 PreviewTaken?.Invoke(this, wholeGroupGrab);
             }
+            ActionLog.Lap("preview");
 
             // Is this brick part of a model that's in the other hand right now?
             Brick otherHand = fromMenu ? null : OtherHandHolding();
+            ActionLog.Lap("other hand check");
 
             // A locked piece of the model in the other hand doesn't come off or move: the grab does nothing. (Except
             // a trigger grab on a locked group, which takes that group off the model.)
@@ -336,6 +408,8 @@ public class Brick : MonoBehaviour
                 _pinnedRotation = transform.localRotation;
                 _pinFrames = 0;
                 _undoStep = null;
+                if (ActionLog.Enabled)
+                    ActionLog.End($"{ActionLog.Describe(this)}; pinned to other hand");
                 return;
             }
 
@@ -347,10 +421,12 @@ public class Brick : MonoBehaviour
             bool fromInventory = IsStored && WristInventory.TakeOut(this);
 
             PutDownStack();
+            ActionLog.Lap("hold");
 
             // Gripping a part beyond a joint poses it (turns it around the joint) instead of lifting the model.
             if (wholeGroupGrab && !fromInventory && !fromMenu)
                 _articulation = Articulation.TryBegin(this, evt.Pose.position);
+            ActionLog.Lap("articulation");
 
             // Otherwise it's coming off the model in the other hand, which stops carrying it.
             if (otherHand != null && _articulation == null)
@@ -360,16 +436,18 @@ public class Brick : MonoBehaviour
                     PickUpGroup(otherHand);
                 otherHand.RefreshGroupConnections();
             }
+            ActionLog.Lap("other hand");
 
             // Remember where everything was, for Undo.
             _undoStep = null;
+            _spawnedFromMenu = false;
             if (fromMenu)
             {
-                _undoStep = UndoHistory.RecordSpawn(new[] { this }); // undo puts it back in the menu
+                _undoStep = UndoHistory.RecordSpawn(new[] { this }, "taking a part from the menu"); // undo puts it back in the menu
             }
             else if (_articulation != null)
             {
-                _undoStep = UndoHistory.RecordMove(_articulation.MovingBricks);
+                _undoStep = UndoHistory.RecordMove(_articulation.MovingBricks, "turning a joint");
             }
             else if (fromInventory || wholeGroupGrab)
             {
@@ -380,11 +458,26 @@ public class Brick : MonoBehaviour
             }
             else
             {
-                _undoStep = UndoHistory.RecordMove(new[] { this });
+                _undoStep = UndoHistory.RecordMove(new[] { this }, "moving 1 brick");
                 LeaveBond(); // pulled off on its own
             }
+            ActionLog.Lap("undo record");
 
             Grabbed?.Invoke(this);
+            ActionLog.Lap("grabbed event");
+
+            if (ActionLog.Enabled)
+            {
+                ActionLog.End($"{ActionLog.Describe(this)}; wholeGroup={wholeGroupGrab}; {ActionLog.GrabInputAge(HeldHand)}");
+                _grabStats = true;
+                _grabStatsStart = Time.realtimeSinceStartup;
+                _grabStatsFirstFrame = 0f;
+                _grabStatsWorstFrame = 0f;
+                _grabStatsFrames = 0;
+                _grabStatsStartPosition = transform.position;
+                _grabStatsMoved = false;
+                _grabStatsMovedAt = 0f;
+            }
         }
         else if (evt.Type == PointerEventType.Move && _articulation != null)
         {
@@ -393,9 +486,21 @@ public class Brick : MonoBehaviour
         else if ((evt.Type == PointerEventType.Unselect || evt.Type == PointerEventType.Cancel)
                  && _grabbable.SelectingPointsCount == 0)
         {
+            ReleaseHeld();
+        }
+
+    }
+
+    /// <summary>
+    /// The shared let-go path: snap, set down, store on a wrist, trash, or put a held pose back.
+    /// Used by the normal ISDK release and by a ray-held brick when its button comes up.
+    /// </summary>
+    void ReleaseHeld()
+    {
             // Only snap once every hand has let go.
             Held.Remove(this);
             HideGhosts();
+            LogCarryStats("release");
 
             // It was a locked piece of the model in the other hand: it never moved. Hold it there for a
             // frame or two more, in case the grab system moves it once more after letting go.
@@ -419,6 +524,7 @@ public class Brick : MonoBehaviour
             if (SetBuilder.TryPlace(this))
             {
                 UndoHistory.Discard(_undoStep);
+                UndoHistory.ForgetCreated(this);
                 return;
             }
 
@@ -430,34 +536,45 @@ public class Brick : MonoBehaviour
             }
 
             // Dropped into a trash can: it goes, along with everything it's carrying (they're its children).
-            if (TrashCan.Contains(transform.TransformPoint(_body.center)) && HoldsLockedBricks())
-            {
-                // Locked pieces can't be thrown away by accident; it's put down as usual instead.
-                Sandbox.Message("This model has locked pieces. Unlock them (X) before throwing it away");
-            }
-            else if (TrashCan.Contains(transform.TransformPoint(_body.center)))
+            ActionLog.Start("trash");
+            bool overTrash = TrashCan.Contains(transform.TransformPoint(_body.center));
+            ActionLog.Lap("detect trash");
+            if (overTrash)
             {
                 var trashed = new List<Brick> { this };
                 foreach ((Brick carried, Transform _) in _carried)
                     trashed.Add(carried);
+                ActionLog.Lap("collect trashed");
+
+                string trashInfo = ActionLog.Enabled ? $"{ActionLog.Describe(this)}; trashed={trashed.Count}" : null;
                 foreach (Brick brick in trashed)
                     Trashed?.Invoke(brick);
+                ActionLog.Lap("trashed event");
+
                 ClearCarried();
+                ActionLog.Lap("clear carried");
 
                 if (CameFromMenu(_undoStep))
                 {
                     // Straight from a menu into the trash: nothing worth undoing.
                     UndoHistory.Discard(_undoStep);
                     Destroy(gameObject);
+                    ActionLog.Lap("destroy call");
+                    ActionLog.End(trashInfo + "; destroy deferred");
                 }
                 else
                 {
                     // Hidden rather than deleted, so Undo can bring it back.
-                    UndoHistory.MarkTrashed(_undoStep, this, trashed);
+                    UndoHistory.MarkTrashed(_undoStep, this, trashed,
+                        trashed.Count == 1 ? "trashing 1 part" : $"trashing {trashed.Count} parts");
+                    ActionLog.Lap("mark undo");
                     gameObject.SetActive(false);
+                    ActionLog.Lap("hide");
+                    ActionLog.End(trashInfo);
                 }
                 return;
             }
+            ActionLog.Cancel();
 
             TrySnap();
 
@@ -481,7 +598,43 @@ public class Brick : MonoBehaviour
                 foreach (Brick assembly in assemblies)
                     AssemblyPlaced.Invoke(assembly);
             }
+            }
+
+    // ---------- Grab timing (tickets 22 and 24) ----------
+
+    void SampleGrabStats()
+    {
+        if (!_grabStats)
+            return;
+
+        float dt = Time.unscaledDeltaTime;
+        _grabStatsFrames++;
+        _grabStatsWorstFrame = Mathf.Max(_grabStatsWorstFrame, dt);
+        if (_grabStatsFrames == 1)
+            _grabStatsFirstFrame = dt;
+        if (!_grabStatsMoved && (transform.position - _grabStatsStartPosition).sqrMagnitude > 0.00000001f)
+        {
+            _grabStatsMoved = true;
+            _grabStatsMovedAt = Time.realtimeSinceStartup;
         }
+    }
+
+    void LogCarryStats(string reason)
+    {
+        if (!_grabStats)
+            return;
+        _grabStats = false;
+        if (!ActionLog.Enabled)
+            return;
+
+        float seconds = Time.realtimeSinceStartup - _grabStatsStart;
+        float average = _grabStatsFrames > 0 ? seconds * 1000f / _grabStatsFrames : 0f;
+        string moved = _grabStatsMoved
+            ? $"first move after {(_grabStatsMovedAt - _grabStatsStart) * 1000f:0.0} ms"
+            : "no movement";
+        ActionLog.Write("carry", $"{ActionLog.Describe(this)}; ended={reason}; held {seconds:0.00} s, " +
+            $"{_grabStatsFrames} frames, avg {average:0.0} ms, worst {_grabStatsWorstFrame * 1000f:0.0} ms, " +
+            $"first frame {_grabStatsFirstFrame * 1000f:0.0} ms, {moved}");
     }
 
     /// <summary>Raised when a brick whose part is an assembly of other parts has been put down.</summary>
@@ -529,7 +682,8 @@ public class Brick : MonoBehaviour
     /// <summary>
     /// Set when this brick isn't a single part but the carrier of a locked body: a rigid group of locked
     /// pieces collapsed into one object (see LockedBody). It has no part; the body gives it its shape,
-    /// grab boxes, and exposed connection points. It can't be recolored, duplicated, stored, or thrown away.
+    /// grab boxes, and exposed connection points. It can't be recolored, duplicated, or stored, but it can
+    /// be thrown away and brought back by Undo.
     /// </summary>
     public LockedBody Locked => _locked;
     public bool IsLockedBody => _locked != null;
@@ -682,19 +836,6 @@ public class Brick : MonoBehaviour
         return false;
     }
 
-    // Whether this brick or anything it's carrying is locked.
-    bool HoldsLockedBricks()
-    {
-        if (IsSectionLocked)
-            return true;
-        foreach ((Brick carried, Transform _) in _carried)
-        {
-            if (carried != null && carried.IsSectionLocked)
-                return true;
-        }
-        return false;
-    }
-
     /// <summary>The highest section number in use (new ones count up from here).</summary>
     public static int NewestSection => s_newestSection;
 
@@ -741,6 +882,11 @@ public class Brick : MonoBehaviour
         return best;
     }
 
+    // Every buildable brick's world connectors, for finding a grabbed group without checking every brick
+    // against every member. Reused so a grab doesn't allocate a big grid each time.
+    static readonly ConnectorGrid GroupWorldGrid = new ConnectorGrid();
+    static readonly List<int> GroupWorldFound = new List<int>();
+
     // Every brick connected to this one (above or below), plus bonded bricks, this one first.
     //
     // What's in another hand stays there. Normally that means nothing held or carried by another hand joins
@@ -765,12 +911,26 @@ public class Brick : MonoBehaviour
             return true;
         }
 
+        // Index every candidate's connectors once. Each member then looks only near its own connectors,
+        // instead of scanning every brick in the room for every member of the group.
+        GroupWorldGrid.Clear();
+        foreach (Brick other in AllBricks)
+        {
+            if (other == null || !other.IsBuildable || other.IsBaseplate)
+                continue;
+            other.UpdateWorldConnectors();
+            for (int i = 0; i < other._worldConnectors.Count; i++)
+                GroupWorldGrid.Add(other._worldConnectors[i], other);
+        }
+
         for (int i = 0; i < group.Count; i++)
         {
+            Brick member = group[i];
+
             // Bonded bricks come along whether or not they connect by studs.
-            if (group[i]._bond != null)
+            if (member._bond != null)
             {
-                foreach (Brick bonded in group[i]._bond.members)
+                foreach (Brick bonded in member._bond.members)
                 {
                     if (MayJoin(bonded))
                     {
@@ -780,16 +940,25 @@ public class Brick : MonoBehaviour
                 }
             }
 
-            foreach (Brick other in AllBricks)
+            member.UpdateWorldConnectors();
+            for (int c = 0; c < member._worldConnectors.Count; c++)
             {
-                if (MayJoin(other) && group[i].IsConnectedTo(other))
+                Connector mine = member._worldConnectors[c];
+                GroupWorldGrid.Query(mine, 0.002f, GroupWorldFound);
+                foreach (int index in GroupWorldFound)
                 {
-                    inGroup.Add(other);
-                    group.Add(other);
+                    Brick other = GroupWorldGrid[index].owner;
+                    if (other == member || !MayJoin(other))
+                        continue;
+                    if (!Connections.AreMated(mine, GroupWorldGrid[index].connector))
+                        continue;
+                    if (inGroup.Add(other))
+                        group.Add(other);
                 }
             }
         }
 
+        ActionLog.Lap("collect group");
         return group;
     }
 
@@ -808,8 +977,10 @@ public class Brick : MonoBehaviour
             _carriedSet.Add(group[i]);
             t.SetParent(transform, worldPositionStays: true);
         }
+        ActionLog.Lap("reparent group");
 
         BuildGroupConnections(group);
+        ActionLog.Lap("group setup");
     }
 
     // Stops carrying one brick (it's being taken by the other hand): it goes back under its own parent.
@@ -843,6 +1014,17 @@ public class Brick : MonoBehaviour
     /// </summary>
     public bool TurnInHand(Quaternion turn)
     {
+        if (_remoteHoldHand >= 0 && _pinnedTo == null && _articulation == null)
+        {
+            if (ControllerPointer.TryForward(_remoteHoldHand, 0.01f, out _, out Quaternion handRotation))
+            {
+                // Keep the turn relative to the controller so it travels with the hand afterwards.
+                _remoteHoldTurn = Quaternion.Inverse(handRotation) * turn * handRotation * _remoteHoldTurn;
+                FollowRemoteHand();
+                return true;
+            }
+            return false;
+        }
         if (_grabbable == null || _grabbable.SelectingPointsCount == 0 || _pinnedTo != null || _articulation != null)
             return false;
         var follower = GetComponent<GrabFreeTransformer>(); // the grab's default, added by the Grabbable at Start
@@ -902,6 +1084,7 @@ public class Brick : MonoBehaviour
                 _groupIndex.Add(member._connectors[i].InWorld(member.transform).Moved(offset, toLocal), member, false, marker ? 1 : 0);
             }
         }
+        ActionLog.Lap("connector grid");
 
         _groupConnectors.Clear();
         List<int> found = QueryScratch;
@@ -928,6 +1111,7 @@ public class Brick : MonoBehaviour
             if (!used)
                 _groupConnectors.Add(item.connector);
         }
+        ActionLog.Lap("free connectors");
 
         BuildGroupGhost(group);
     }
@@ -1713,7 +1897,7 @@ public class Brick : MonoBehaviour
     // combined shape) where it would snap if released now.
     void UpdateGhost()
     {
-        bool held = _grabbable != null && _grabbable.SelectingPointsCount > 0;
+        bool held = _remoteHoldHand >= 0 || (_grabbable != null && _grabbable.SelectingPointsCount > 0);
         if (!held)
         {
             _searchedVersion = -1;
@@ -1900,7 +2084,10 @@ public class Brick : MonoBehaviour
     {
         DestroyGroupGhost();
         if (ghostMaterial == null || group.Count < 2)
+        {
+            ActionLog.Lap("group ghost");
             return;
+        }
 
         // This brick's space, so the preview can be placed wherever the group would snap.
         Matrix4x4 toLocal = Matrix4x4.TRS(transform.position, transform.rotation, Vector3.one).inverse;
@@ -1948,6 +2135,7 @@ public class Brick : MonoBehaviour
                                       toLocalRotation * member.transform.rotation);
         }
         _groupGhost.SetActive(false);
+        ActionLog.Lap("group ghost");
     }
 
     void DestroyGroupGhost()

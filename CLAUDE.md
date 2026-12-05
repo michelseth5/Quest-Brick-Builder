@@ -5,7 +5,10 @@ The owner is new to Unity, so give click-by-click editor instructions when Unity
 
 ## Stack
 - Meta XR All-in-One SDK (v207): Camera Rig, Passthrough, Comprehensive Interaction Rig building blocks.
-  Thumbstick locomotion is disabled (FirstPersonLocomotor component unchecked on PlayerController).
+  There is no synthetic locomotion: `DisableLocomotion.cs` turns off every `Oculus.Interaction.Locomotion`
+  component after the scene loads. Unticking `FirstPersonLocomotor` is not enough — the rig's
+  `LocomotionEventsConnection` calls its handlers directly and still moves the player, which MRUK's world
+  lock then fights (the whole view lurches). The thumbsticks only turn held bricks.
 - MR Utility Kit (MRUK prefab in scene) for real tables/floor. Scene permission requested on startup.
 - LDraw parts library in `LDraw/ldraw/` (gitignored, ~146 MB), plus the unofficial library in `LDraw/unofficial/`
   (gitignored; `LDrawParser.FindPartFile` / `Load()` search official parts, then unofficial). Credit required: see CREDITS.md.
@@ -18,6 +21,9 @@ The owner is new to Unity, so give click-by-click editor instructions when Unity
   Each thumbstick push quarter-turns what that hand holds (`Sandbox.TurnHeldWithThumbsticks` -> `Brick.TurnInHand`:
   left/right about up, up/down about the level line across the view; re-takes the GrabFreeTransformer's offset).
   Also lets the trigger select GrabInteractors at startup.
+- `DisableLocomotion.cs`: after scene load, disables all `Oculus.Interaction.Locomotion` components (60 in the
+  current rig). The Meta locomotion event connection invokes disabled handlers directly, so unticking
+  `FirstPersonLocomotor` alone left slide/turn locomotion moving the Camera Rig under MRUK's world lock.
 - `BrickTray.cs` + `PlaceInFrontOfUser.cs`: older test helper that lays out one of each catalog part.
 - `RoomSurfaces.cs`: upward-facing MRUK plane lookup (tables, floor, ...); falls back to the floor-level tracking
   space height when the room scan has nothing there. Bricks only set down within `maxSurfaceSnap` (3 cm), else float.
@@ -26,7 +32,12 @@ The owner is new to Unity, so give click-by-click editor instructions when Unity
 - `Sandbox.cs`: sandbox mode. Y = parts menu (categories -> grid of real, grabbable preview bricks),
   B = color menu (`BrickColors.cs`, 30 LDraw colors), A = duplicate held brick/group.
   Spawns baseplate (part 3811) and `TrashCan`. Menus are built in code (`MenuUI.cs`: `MenuPanel`,
-  `MenuButton` = RayInteractable + ColliderSurface created at runtime). One-line texts keep a readable size (shrink to
+  `MenuButton` = RayInteractable + ColliderSurface created at runtime). Every `MenuPanel` background is also an
+  invisible trigger ray surface (`MenuRay.cs`): the ray stays visible over gaps/labels, hides over a brick in front,
+  and the panel itself is not selectable. Handles under panels are ray targets too: hold the trigger to drag the
+  panel/book with the ray; panels turn to face you during a ray drag (Set Builder model/tray handles opt out).
+  The instruction book controls have a dark backing bar, and its PDF pages
+  are non-selectable ray surfaces. One-line texts keep a readable size (shrink to
   80% of the box height at most) and end in "…"; a button's `MarqueeText` scrolls the rest while it's pointed at.
   Plain texts can scroll too (`MarqueeText.AddTo`: invisible RayInteractable). Bin labels are quantity first
   ("3x Brick 1 x 2") and scroll; the bin has Type and Color filter toggles (PlayerPrefs `BinFilterType`/`BinFilterColor`),
@@ -80,13 +91,22 @@ The owner is new to Unity, so give click-by-click editor instructions when Unity
   Oct 26 castle save: 3,341 locked pieces in 6 groups, so one-finger grabs left groups behind); the next X unlocks.
   Auto-lock (`Sandbox.AutoLock`, Settings: after 5 s / 15 s / Off, `GameSettings.AutoLockSeconds`): once nothing has
   been held that long, each model (2+ pieces) locks its loose pieces (`LockLoose(..., automatic)`, quiet unless the
-  drift check finds something); off during Build a Set; clears undo. Ghost snap searches over 4 ms are spaced out
+  drift check finds something); off during Build a Set; one undo step per pass (all models it locked unlock together).
+  Ghost snap searches over 4 ms are spaced out
   (`Brick._nextSearchAt`, ~25% of the time; release still searches fresh). Shadows: the Quest uses the URP package's
   default asset (2,048 px over 50 m, flickering); `Sandbox.ApplyShadows` sets 3 m at startup and Settings > Shadows
   turns lights' shadows off/on.
 - Locked sections: `Brick.LockedSection` (0 = loose; numbers count up in the order locked, `Brick.NewestSection`).
-  X (`Sandbox.ToggleLock`) on the held model, else the one within 12 cm of the left controller (`Brick.Nearest`,
-  `Brick.WholeModel`): locks its loose bricks as a new section, or if none are loose unlocks the newest section.
+  The press decides: our own 1.2 cm cue ball sits at the left controller's grab location (9 mm right and 0.5 mm
+  forward; the SDK/system pointer is a separate white ball). It turns green when a locked piece is within 1 cm
+  (between the ball radius and the locked body's grab-box scale) and starts an unlock preview
+  (`Sandbox.PressX`/`HoldX`/`ReleaseX`); release unlocks only that piece, losing contact cancels and never falls
+  back to `ToggleLock`. With a white cue ball X does the old
+  lock/join/unlock-newest path. The ball is pinned to the grab location, not the pointer pose, so the thumbstick
+  can't make it jump; only the left ball is tinted, via a property block. A locked body held in either hand shows
+  "Put the model down to unlock a piece" and consumes the press. Otherwise X (`Sandbox.ToggleLock`) on the held model, else the one within 12 cm of the left controller
+  (`Brick.Nearest`, `Brick.WholeModel`): locks its loose bricks as a new section, or if none are loose unlocks the
+  newest section.
   A locked brick can only be grabbed with its whole model; models holding locked bricks can't be trashed. Saved as
   `0 !QUESTBRICK LOCK <n>` before the part line; loading offsets by the sections already in the room.
 - Assemblies: parts LDraw supplies as "(Complete)"/"Poseable" files that only place other parts (61903 universal
@@ -123,9 +143,11 @@ The owner is new to Unity, so give click-by-click editor instructions when Unity
   the root, added before ISDK's Start collects colliders), and only its exposed connectors; partly used ones keep
   the connectors covering them (`fullyUsedInside`/`partlyUsedInside` seed `UpdateConnectorUse`). Bricks with 48+
   connectors use a local `ConnectorGrid` (`ForEachMatedPair`, used by `IsConnectedTo`, `UpdateConnectorUse`,
-  `Articulation.Classify`). `Sandbox.Collapse`/`Unlock` rebuild every body of the model on each X (full rebuild; fine
-  to ~1,000s of pieces, make incremental later). X on a held model is deferred until it's put down
-  (`_pendingLock`). Bodies can't be trashed, duplicated, or stored on a wrist; undo history is cleared on lock/unlock.
+  `Articulation.Classify`). `Sandbox.Collapse`/`Unlock` rebuild every body of the model on each X (a single-piece
+  unlock rebuilds only the affected body; full rebuild is fine to ~1,000s of pieces, make incremental later). X on a
+  held model is deferred until it's put down
+  (`_pendingLock`). Bodies can't be duplicated or stored on a wrist; trashing one hides it so Undo can restore it.
+  Lock/unlock keeps the replaced bricks/bodies inactive, so Undo restores them and older steps stay valid.
   Saves write each piece (`Locked.Explode`) with `LOCK <n>`; loading builds bodies straight from placements.
   Bodies over 150k triangles show no ghost.
 - Hidden studs: the parser tags every stud-family primitive instance (stud*/stu2*: top studs, tubes, posts) as a
@@ -158,12 +180,20 @@ The owner is new to Unity, so give click-by-click editor instructions when Unity
   if available + part import + `SetData` + CREDITS.md line.
 - `PartsBin.cs`: Build It Yourself mode. A panel with one set's parts (`SetData.PartsList()`), category
   filter + pages, counts; grabbing a preview takes one; trashing a set part returns it (`Brick.Trashed`);
-  Finish Model bonds the built parts. Only on-screen previews exist as bricks. Grip-grabbing a bin
-  preview takes the whole remaining stack ("xN" label); stored at a wrist it becomes an xN slot
+  Finish Model (click twice within 3 s) bonds the built parts, and Separate Model breaks that bond again; Undo
+  reverses either. They sit side by side in a footer under the filters; Instructions sits just right of the
+  centred set name. Only on-screen previews exist as bricks. Grip-grabbing a bin preview takes the whole
+  remaining stack ("xN" label); stored at a wrist it becomes an xN slot
   (`WristInventory.Stored` + `AddLoaded`), released elsewhere the extras return to the bin.
   Save Everything during a bin build writes `0 !QUESTBRICK SET <set> BOOK <booklet> <page>` and `0 !QUESTBRICK FROMSET`
   before bin parts (`WRIST ... FROMSET` for wrist stacks); loading it calls `PartsBin.Resume` (bin minus those parts)
   and `InstructionBook.ResumeAt`. The book also remembers each set's booklet/page in PlayerPrefs (`BookPlace:<set>`).
+- Parts picker (2026-12): `PartPickerSettings` stores **Preview 80/60%** and **Panel Standard/Large**
+  (0.55×0.65 or 0.68×0.82 m plus the Type/Color filter columns). `PartGridLayout` packs parts into
+  fixed grids (5×4/7×5/6×5/8×6) with multi-cell spans; order is preserved and gaps are left. `PartPreviewSlot`
+  gives ray/near-hand focus (100%, lifts 5 cm, dims neighbours, focus bubble) and ray take (trigger one,
+  grip stack) sends a real brick to the hand. Labels are two wrapped lines; `MenuStyle` now draws 1–2 mm
+  rounded slabs/buttons, and panel handles are Horizon Home-style pills. Ticket 02 owns Recent/Needed next.
 - Removing sets: "Remove a Set" under both set lists (click twice). Built-in sets can't leave the APK, so
   `SetData.Remove` hides them (PlayerPrefs `RemovedSets`; `LoadAll` skips them; Settings brings them back);
   `InstructionBook.DeleteInstructions` deletes the PDFs, page cache and saved page. Saved models stay.
@@ -178,6 +208,11 @@ The owner is new to Unity, so give click-by-click editor instructions when Unity
   meshes + `PartStore` files (`persistentDataPath/Parts/<id>.part`, versioned binary) on the main thread, then
   `SetData.SaveDownloaded` (`Sets/<set>.json`; `LoadAll` merges, a download replaces a built-in set of the same number;
   `Remove` deletes downloads, hides built-ins). `Sandbox.FindPart` falls back to `PartStore.Find`; `HasPart` doesn't load.
+  Minifig torso assemblies (`973cXXhYY…`) expand at import to `973` + one `3818` + one `3819` + two `3820`
+  (`MinifigTorso`/`MinifigColors`); the arm/hand colors come from Rebrickable's minifig codes, and the log detail
+  names them. Minifig lower assemblies expand to `3815` hips + legs (`MinifigLegs`): `970cXX` gives
+  `3816`/`3817`, medium `37364cXX` gives `37365`/`37366`; the row color is the hips and `cXX` is the legs.
+  Short/long legs are one-piece LDraw parts. Printed minifig parts stay plain until ticket 09.
   Typing uses `VirtualKeyboard.cs` (the game's own laser-clicked key panel): TouchScreenKeyboard opened nothing from
   these screens on the Quest (Oct 23), even unsecured. (ModelMenu Rename still uses the system keyboard.)
   `Sandbox.StartMenuVersion` lets the menu redraw only while one of its screens is showing. Offline check (Oct 2026):
@@ -285,6 +320,14 @@ The owner is new to Unity, so give click-by-click editor instructions when Unity
   = spawn steps (undo deletes them, firing `Trashed` so the bin takes them back). Trashed bricks are
   deactivated, not destroyed, until their step falls out of the 30-step history. Wrist storing and set
   placement discard the step. Undo = left thumbstick click or the parts menu's Undo button (not while holding).
+  Each step has a description shown as `Undone: ...` (moving 3 bricks, taking a part from the menu, trashing
+  2 parts, copying 1 part, turning a joint, finishing the model, separating the model). Finish Model records
+  an unbond step, so Undo leaves every part on its own; Separate records the bonds first, so Undo restores them.
+- Locking, unlocking, joining and auto-lock keep the pre-change bricks/bodies inactive in an undo step
+  (`UndoHistory.BeginLock`/`Hide`/`NoteCreated`/`CommitLock`). Undo destroys what the action created, reactivates
+  the originals, and restores lock sections; older steps keep pointing at the originals, so they stay undoable.
+  Auto-lock is one step per pass. Hidden objects are freed when the step leaves the 30-step history. Trashing a
+  locked Build It Yourself body returns its `fromSet` pieces to the bin; Undo takes them out again.
 
 ## Posing joints (`Articulation.cs`)
 - Links between bricks are rigid if any mated pair is quarter-turn/generic or two pairs lie on different

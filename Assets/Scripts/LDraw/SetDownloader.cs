@@ -3,7 +3,6 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using LDrawImport;
@@ -70,8 +69,8 @@ public static class SetDownloader
     [Serializable] class InventoryResponse { public string next; public InventoryEntry[] results; }
     [Serializable] class InventoryEntry { public PartInfo part; public ColorInfo color; public int quantity; public bool is_spare; }
     [Serializable] class PartInfo { public string part_num; public string name; public PartIds external_ids; }
-    [Serializable] class PartIds { public string[] LDraw; }
-    [Serializable] class ColorInfo { public string name; public ColorIds external_ids; }
+    [Serializable] class PartIds { public string[] LDraw; public string[] BrickLink; }
+    [Serializable] class ColorInfo { public int id; public string name; public ColorIds external_ids; }
     [Serializable] class ColorIds { public LDrawColorIds LDraw; }
     [Serializable] class LDrawColorIds { public int[] ext_ids; }
 #pragma warning restore 0649
@@ -229,10 +228,10 @@ public static class SetDownloader
 
     /// <summary>
     /// Adds a set to the game: parts list, instructions (if `omrUrl`), and every part it needs that isn't
-    /// available yet (`have` says which are). done(summary) or failed(reason).
+    /// available yet (`have` says which are). done(summary, report) or failed(reason).
     /// </summary>
     public static IEnumerator AddSet(SetInfo info, string omrUrl, Func<string, bool> have,
-                                     Action<string, float> progress, Action<string> done, Action<string> failed)
+                                     Action<string, float> progress, Action<string, ImportReport> done, Action<string> failed)
     {
         bool stop = false;
         void Fail(string reason)
@@ -258,6 +257,9 @@ public static class SetDownloader
         // 2. The parts list from Rebrickable (every page; minifigure parts in, spares out).
         progress("Getting the parts list from Rebrickable…", 0.05f);
         var totals = new Dictionary<(string, int), int>();
+        var rows = new List<ImportRow>();
+        var lookup = new PartLookup(LibraryRoot);
+        ImportReport report = ImportReportBuilder.CreateReport(info.set_num, info.name);
         string url = $"{RebrickableApi}sets/{info.set_num}/parts/?page_size=100&inc_part_details=1&inc_color_details=1&inc_minifig_parts=1";
         while (url != null && !stop)
         {
@@ -271,11 +273,41 @@ public static class SetDownloader
                 if (entry.is_spare)
                     continue;
                 // Rebrickable's part and color numbers differ from LDraw's; use their LDraw cross-references.
-                string partId = PickLDrawPart(entry.part);
+                PartMatch match = lookup.Resolve(new PartIdentity(entry.part.part_num, entry.part.name,
+                                                                  entry.part.external_ids?.LDraw,
+                                                                  entry.part.external_ids?.BrickLink));
                 int[] colors = entry.color?.external_ids?.LDraw?.ext_ids;
-                int colorCode = colors != null && colors.Length > 0 ? colors[0] : 16;
-                var key = (partId.ToLowerInvariant(), colorCode);
-                totals[key] = totals.TryGetValue(key, out int quantity) ? quantity + entry.quantity : entry.quantity;
+                bool hasLdrawColor = colors != null && colors.Length > 0;
+                int colorCode = hasLdrawColor ? colors[0] : 16;
+                // The log shows the LDraw code, or the Rebrickable color id when the color has no LDraw code.
+                int reportColorCode = hasLdrawColor ? colorCode : entry.color?.id ?? 9999;
+                string description = match.Kind == PartMatchKind.Exact || match.Id == null
+                    ? null
+                    : lookup.Description(match.Id);
+                var row = new ImportRow(entry.part.part_num, entry.part.name, entry.color?.name,
+                                        reportColorCode, entry.quantity, match, description);
+                AssemblyExpansion expansion = MinifigAssemblies.Expand(entry.part.part_num, match.Id, colorCode, entry.quantity);
+                rows.Add(row);
+                ImportReportBuilder.AddRow(report, row,
+                    expansion.Expanded ? expansion.Detail : null,
+                    expansion.Expanded ? expansion.PieceCount : -1);
+                if (match.Kind == PartMatchKind.Missing)
+                    continue;
+                if (expansion.Expanded)
+                {
+                    foreach (ExpandedPart part in expansion.Parts)
+                    {
+                        var partKey = (part.Id.ToLowerInvariant(), part.ColorCode);
+                        totals[partKey] = totals.TryGetValue(partKey, out int existing)
+                            ? existing + part.Quantity
+                            : part.Quantity;
+                    }
+                }
+                else
+                {
+                    var key = (match.Id.ToLowerInvariant(), colorCode);
+                    totals[key] = totals.TryGetValue(key, out int quantity) ? quantity + entry.quantity : entry.quantity;
+                }
             }
             url = string.IsNullOrEmpty(page.next) ? null : page.next;
             if (url != null)
@@ -318,7 +350,7 @@ public static class SetDownloader
                               .Where(id => !have(id))
                               .ToList();
         var made = new List<(string id, LDrawMeshData data)>();
-        var missing = new List<string>();
+        var parseFailures = new List<(string id, string message)>();
         int parsed = 0;
         Task parse = Task.Run(() =>
         {
@@ -339,9 +371,9 @@ public static class SetDownloader
                             queue.Add(componentId);
                     }
                 }
-                catch (Exception)
+                catch (Exception e)
                 {
-                    missing.Add(id);
+                    parseFailures.Add((id, e.Message));
                 }
                 Interlocked.Increment(ref parsed);
             }
@@ -357,7 +389,16 @@ public static class SetDownloader
             yield break;
         }
 
-        // 5. Meshes and part files, a few per frame (Unity objects are made on the main thread).
+        // 5. Record parts that didn't build and parts that built with sub-files missing.
+        foreach ((string id, string message) in parseFailures)
+            ImportReportBuilder.AddParseFailure(report, rows, id, message, lookup.Description(id));
+        foreach ((string id, LDrawMeshData data) in made)
+        {
+            if (data.MissingFiles != null && data.MissingFiles.Count > 0)
+                ImportReportBuilder.AddMissingSubparts(report, rows, id, data.Description, data.MissingFiles);
+        }
+
+        // 6. Meshes and part files, a few per frame (Unity objects are made on the main thread).
         float sliceStart = Time.realtimeSinceStartup;
         for (int i = 0; i < made.Count; i++)
         {
@@ -376,7 +417,7 @@ public static class SetDownloader
             }
         }
 
-        // 6. The set.
+        // 7. The set.
         SetData set = ScriptableObject.CreateInstance<SetData>();
         set.name = info.set_num;
         set.setNumber = info.set_num;
@@ -388,57 +429,12 @@ public static class SetDownloader
             set.steps = steps;
         SetData.SaveDownloaded(set);
 
-        string summary = $"Added {info.name}: {inventory.Sum(i => i.quantity)} parts";
+        ImportErrorLog.Write(report);
+
+        string summary = $"Added {info.name}: {report.PieceCount} parts";
         summary += steps != null ? $", {steps.Count} building steps" : " (parts list only, no step-by-step instructions)";
-        if (missing.Count > 0)
-            summary += $". {missing.Count} part{(missing.Count == 1 ? " isn't" : "s aren't")} in the LDraw library and will be left out";
+        summary += ImportReportText.ProblemSummary(report);
         progress(summary, 1f);
-        done(summary);
-    }
-
-    // Rebrickable may list several LDraw numbers for one part, including old ones LDraw has since renamed
-    // ("~Moved to ..."). Prefer a current part that's in the library, so each part is made once.
-    static string PickLDrawPart(PartInfo part)
-    {
-        string[] candidates = part.external_ids?.LDraw != null && part.external_ids.LDraw.Length > 0
-            ? part.external_ids.LDraw
-            : new[] { part.part_num };
-
-        foreach (string id in candidates)
-        {
-            string path = LDrawParser.FindPartFile(LibraryRoot, id);
-            if (path == null)
-                continue;
-            string[] lines = LDrawParser.Files.ReadAllLines(path);
-            if (lines.Length == 0 || !lines[0].StartsWith("0 ~Moved"))
-                return id;
-        }
-        foreach (string id in candidates)
-        {
-            if (LDrawParser.FindPartFile(LibraryRoot, id) != null)
-                return id;
-        }
-        // No LDraw version of this exact part: a plain one rather than a gap.
-        foreach (string id in candidates.Append(part.part_num))
-        {
-            foreach (string fallback in PlainVersions(id))
-            {
-                if (LDrawParser.FindPartFile(LibraryRoot, fallback) != null)
-                    return fallback;
-            }
-        }
-        return candidates[0];
-    }
-
-    // Unprinted stand-ins: "3023pr0007" -> "3023"; minifigure leg and torso assemblies -> the standard ones.
-    static IEnumerable<string> PlainVersions(string id)
-    {
-        string withoutPrint = Regex.Replace(id, "pr\\d+[a-z]?$", "");
-        if (withoutPrint != id)
-            yield return withoutPrint;
-        if (id.StartsWith("970c"))
-            yield return "3815c01"; // hips and legs
-        if (id.StartsWith("973c"))
-            yield return "973";     // torso
+        done(summary, report);
     }
 }

@@ -197,6 +197,8 @@ public class WristInventory : MonoBehaviour
 
         slot.items.Add(new Item { root = root, members = members });
         RefreshSlot(slot);
+        foreach (Brick member in members)
+            UndoHistory.ForgetCreated(member);
     }
 
     Slot CreateSlot(Wrist wrist, string signature)

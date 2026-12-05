@@ -16,6 +16,60 @@ public class MeshBuilder
         return builder.ToMesh("Box");
     }
 
+    /// <summary>
+    /// A paper-thin rounded rectangle slab centered on the origin, facing -Z (the menu-facing side).
+    /// Used for the flat panels and buttons.
+    /// </summary>
+    public static Mesh RoundedSlab(float width, float height, float depth, float radius, int cornerSegments = 5)
+    {
+        width = Mathf.Max(0.0001f, width);
+        height = Mathf.Max(0.0001f, height);
+        depth = Mathf.Max(0.0001f, depth);
+        radius = Mathf.Clamp(radius, 0f, Mathf.Min(width, height) * 0.5f);
+        if (radius <= 0.00001f)
+            return Box(new Vector3(width, height, depth));
+
+        var points = new System.Collections.Generic.List<Vector2>();
+        float halfW = width * 0.5f, halfH = height * 0.5f;
+        void Arc(float cx, float cy, float start, float end)
+        {
+            for (int i = 0; i <= cornerSegments; i++)
+            {
+                float a = Mathf.Lerp(start, end, i / (float)cornerSegments) * Mathf.Deg2Rad;
+                points.Add(new Vector2(cx + Mathf.Cos(a) * radius, cy + Mathf.Sin(a) * radius));
+            }
+        }
+        Arc(halfW - radius, halfH - radius, 0f, 90f);       // top right
+        Arc(-halfW + radius, halfH - radius, 90f, 180f);    // top left
+        Arc(-halfW + radius, -halfH + radius, 180f, 270f);  // bottom left
+        Arc(halfW - radius, -halfH + radius, 270f, 360f);   // bottom right
+
+        var builder = new MeshBuilder();
+        float frontZ = -depth * 0.5f, backZ = depth * 0.5f;
+        Vector3 frontNormal = Vector3.back, backNormal = Vector3.forward;
+        Vector3 frontCenter = new Vector3(0f, 0f, frontZ);
+        Vector3 backCenter = new Vector3(0f, 0f, backZ);
+
+        for (int i = 0; i < points.Count; i++)
+        {
+            Vector2 a = points[i];
+            Vector2 b = points[(i + 1) % points.Count];
+            Vector3 fa = new Vector3(a.x, a.y, frontZ), fb = new Vector3(b.x, b.y, frontZ);
+            Vector3 ba = new Vector3(a.x, a.y, backZ), bb = new Vector3(b.x, b.y, backZ);
+
+            // Front and back faces, as a fan from the center.
+            builder.AddTriangle(frontCenter, fa, fb, frontNormal, frontNormal, frontNormal, frontNormal);
+            builder.AddTriangle(backCenter, bb, ba, backNormal, backNormal, backNormal, backNormal);
+
+            // Side wall. Counter-clockwise outline in XY, so (-dy, dx) points outward.
+            Vector2 edge = b - a;
+            Vector3 outward = new Vector3(-edge.y, edge.x, 0f).normalized;
+            builder.AddQuad(ba, bb, fb, fa, outward);
+        }
+
+        return builder.ToMesh("Rounded Slab");
+    }
+
     // Adds a triangle facing the given outward direction, fixing the winding if needed.
     void AddTriangle(Vector3 a, Vector3 b, Vector3 c, Vector3 na, Vector3 nb, Vector3 nc, Vector3 outward)
     {

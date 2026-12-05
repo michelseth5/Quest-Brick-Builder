@@ -15,7 +15,7 @@ public class SnapEditor : MonoBehaviour
 {
     const float Ldu = 0.0004f;
     const float DisplaySize = 0.2f;   // the enlarged piece's longest side, meters
-    const float PanelWidth = 0.36f, TypeColumn = 0.08f;
+    const float PanelWidth = 0.44f, TypeColumn = 0.08f;
     const float ButtonHeight = 0.024f, Gap = 0.004f;
 
     enum PointType { Stud, Socket, Bar, BarHole, Clip, Axle, AxleHole, Pin, PinHole, Hinge }
@@ -79,7 +79,9 @@ public class SnapEditor : MonoBehaviour
 
     Sandbox _sandbox;
     MenuPanel _panel;
-    TextMeshPro _status, _details;
+    System.Action _back;
+    bool _usingStart;
+    TMP_Text _status, _details;
 
     BrickPartData _part;
     Color _color;
@@ -105,20 +107,22 @@ public class SnapEditor : MonoBehaviour
     public void Init(Sandbox sandbox)
     {
         _sandbox = sandbox;
-        _panel = MenuPanel.Create("Fix Snapping", "Fix Snapping", new Vector2(PanelWidth, 0.3f), sandbox.CreateHandle());
-        _panel.Closed += () =>
-        {
-            if (_stand != null)
-                CloseDisplay();
-        };
-        _panel.Close();
     }
 
-    /// <summary>Opens the editor for a part, showing it in the given color.</summary>
-    public void Open(BrickPartData part, Color color)
+    /// <summary>Opens the editor inside the Start panel; Back returns to the Start home.</summary>
+    public void OpenInStart(BrickPartData part, Color color, System.Action back)
     {
         if (IsOpen)
             CloseDisplay();
+        _usingStart = true;
+        _back = back;
+        _panel = _sandbox.StartPanel;
+        if (_panel == null)
+        {
+            _usingStart = false;
+            return;
+        }
+
         _part = part;
         _color = color;
         _points.Clear();
@@ -128,12 +132,12 @@ public class SnapEditor : MonoBehaviour
         _placing = null;
         _family = null;
 
-        (Vector3 position, Quaternion rotation) = _sandbox.InFrontOfUser(-0.12f, 0.02f, 0.45f);
+        (Vector3 position, Quaternion rotation) = _sandbox.InFrontOfUser(0.25f, 0f, 0.40f);
         BuildDisplay(position, rotation);
-        _panel.Open(position + rotation * new Vector3(0.27f, 0.02f, 0.03f), rotation);
         BuildPanel();
     }
 
+    /// <summary>Opens the editor for a part, showing it in the given color.</summary>
     // ---------- Display ----------
 
     void BuildDisplay(Vector3 position, Quaternion rotation)
@@ -318,6 +322,12 @@ public class SnapEditor : MonoBehaviour
     {
         if (!IsOpen)
             return;
+        if (_usingStart && (_panel == null || !_panel.IsOpen))
+        {
+            CloseDisplay();
+            _usingStart = false;
+            return;
+        }
         if (_family != null)
             RefreshMarkerColors(); // the pulse
 
@@ -614,10 +624,20 @@ public class SnapEditor : MonoBehaviour
 
     // ---------- Panel ----------
 
+    TMP_Text AddPanelText(string text, Vector3 position, Vector2 size, float fontSize)
+    {
+        if (_panel.Horizon != null)
+            return _panel.Horizon.AddText("Label", text, new Vector2(position.x, position.y), size,
+                fontSize, TextAlignmentOptions.Center, MenuStyle.Text);
+        return MenuStyle.CreateText(_panel.Content, text, position, size);
+    }
+
     void BuildPanel()
     {
+        _sandbox.MarkStartChild();
         _panel.ClearContent();
-        _panel.SetTitle($"Fix Snapping: {_part.ShortName}");
+        _panel.SetTitle("Fix Snapping");
+        _panel.SetSubtitle(_part.ShortName);
 
         // Left: the kinds of point. Right: what goes with the picked kind (adding, its own settings), then moving
         // and deleting the selected point. Along the bottom: grid, save, restore, close.
@@ -628,15 +648,15 @@ public class SnapEditor : MonoBehaviour
                         + 2;                                            // X/Y/Z, and Point Another Way + Delete
         float rightHeight = rightRows * (ButtonHeight + Gap) + Gap * 2f;
         float leftHeight = Families.Length * (ButtonHeight + Gap);
-        float contentHeight = 0.034f + Mathf.Max(leftHeight, rightHeight) + Gap * 2f + (ButtonHeight + Gap) + 0.008f;
+        float contentHeight = 0.052f + Mathf.Max(leftHeight, rightHeight) + Gap * 2f + (ButtonHeight + Gap) + 0.008f;
         float titleBar = _panel.Size.y * 0.5f - _panel.ContentTop; // the same at any size
         _panel.SetSize(new Vector2(PanelWidth, titleBar + contentHeight));
 
         float inner = PanelWidth - 0.02f, left = -inner * 0.5f;
-        float y = _panel.ContentTop - 0.008f;
-        _status = MenuStyle.CreateText(_panel.Content, "", new Vector3(0f, y, -0.001f), new Vector2(inner, 0.012f));
+        float y = _panel.ContentTop - 0.026f;
+        _status = AddPanelText("", new Vector3(0f, y, 0f), new Vector2(inner, 0.012f), 20f);
         y -= 0.014f;
-        _details = MenuStyle.CreateText(_panel.Content, "", new Vector3(0f, y, -0.001f), new Vector2(inner, 0.01f));
+        _details = AddPanelText("", new Vector3(0f, y, 0f), new Vector2(inner, 0.01f), 17f);
         y -= 0.012f + ButtonHeight * 0.5f;
         ShowStatus();
         float top = y;
@@ -648,10 +668,25 @@ public class SnapEditor : MonoBehaviour
             for (int i = 0; i < buttons.Length; i++)
             {
                 (string label, System.Action click, bool active) = buttons[i];
-                MenuButton button = MenuButton.Create(_panel.Content, label,
-                    new Vector3(x0 + each * 0.5f + i * (each + Gap), rowY, 0f), new Vector2(each, ButtonHeight),
-                    active ? MenuStyle.ButtonActive : MenuStyle.Button, label);
-                if (click != null)
+                Vector3 position = new Vector3(x0 + each * 0.5f + i * (each + Gap), rowY, 0f);
+                Vector2 size = new Vector2(each, ButtonHeight);
+                IMenuButtonView button;
+                if (_panel.Horizon != null)
+                {
+                    button = HorizonButton.Create(_panel.Horizon.Content, _panel.Horizon,
+                        HorizonButtonStyle.Secondary, label, position, size, label);
+                    if (button is HorizonButton horizon)
+                    {
+                        horizon.SetStaticSelection(true);
+                        horizon.SetSelected(active);
+                    }
+                }
+                else
+                {
+                    button = MenuButton.Create(_panel.Content, label, position, size,
+                        active ? MenuStyle.ButtonActive : MenuStyle.Button, label);
+                }
+                if (button != null && click != null)
                     button.Clicked += click;
             }
             rowY -= ButtonHeight + Gap;
@@ -671,14 +706,14 @@ public class SnapEditor : MonoBehaviour
         float rightY = top;
         if (_family == null)
         {
-            MenuStyle.CreateText(_panel.Content, "Pick a kind on the left to add one or see where they are",
-                new Vector3(rx + rw * 0.5f, rightY, -0.001f), new Vector2(rw, 0.011f));
+            AddPanelText("Pick a kind on the left to add one or see where they are",
+                new Vector3(rx + rw * 0.5f, rightY, 0f), new Vector2(rw, 0.011f), 18f);
             rightY -= ButtonHeight + Gap;
         }
         else if (family.adds.Length == 0)
         {
-            MenuStyle.CreateText(_panel.Content, "Special fittings and ball joints can be moved or deleted",
-                new Vector3(rx + rw * 0.5f, rightY, -0.001f), new Vector2(rw, 0.011f));
+            AddPanelText("Special fittings and ball joints can be moved or deleted",
+                new Vector3(rx + rw * 0.5f, rightY, 0f), new Vector2(rw, 0.011f), 18f);
             rightY -= ButtonHeight + Gap;
         }
         else
@@ -712,7 +747,7 @@ public class SnapEditor : MonoBehaviour
         Row(left, inner, ref y, ($"Grid: {Grids[_grid]:0} LDU", () => { _grid = (_grid + 1) % Grids.Length; BuildPanel(); }, false),
             ("Save", Save, _changed),
             ("Restore Original", RestoreOriginal, false),
-            ("Close", CloseClicked, false));
+            ("Back", CloseClicked, false));
     }
 
     void ShowStatus()
@@ -807,9 +842,21 @@ public class SnapEditor : MonoBehaviour
         if (_changed && Time.time > _discardArmedUntil)
         {
             _discardArmedUntil = Time.time + 3f;
-            _status.text = "Not saved: click Close again to throw these changes away";
+            _status.text = "Not saved: click Back again to throw these changes away";
             return;
         }
-        _panel.Close(); // (closes the display too)
+        CloseDisplay();
+        if (_usingStart)
+        {
+            _usingStart = false;
+            System.Action back = _back;
+            _back = null;
+            _panel = null;
+            back?.Invoke();
+        }
+        else
+        {
+            _panel?.Close();
+        }
     }
 }

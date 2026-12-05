@@ -91,7 +91,7 @@ public class SetBuilder : MonoBehaviour
         _root.SetPositionAndRotation(point - facing * bottom, facing);
 
         // A handle at the front edge moves the whole build.
-        _handle = _sandbox.CreateHandle();
+        _handle = _sandbox.CreateHandle(faceUser: false);
         _handle.SetPositionAndRotation(
             _root.TransformPoint(bottom + new Vector3(0f, 0.006f, -_modelBounds.extents.z - 0.03f)), _root.rotation);
         _handleToRoot = _handle.InverseTransformPoint(_root.position);
@@ -234,7 +234,7 @@ public class SetBuilder : MonoBehaviour
             _root.TransformPoint(new Vector3(_modelBounds.max.x + 0.06f, _modelBounds.min.y, _modelBounds.min.z)), _root.rotation);
         _traySlab = MenuStyle.CreateBox(_tray, "Tray", Vector3.zero, Vector3.one * 0.01f, MenuStyle.Panel).GetComponent<MeshFilter>();
 
-        _trayHandle = _sandbox.CreateHandle();
+        _trayHandle = _sandbox.CreateHandle(faceUser: false);
         _trayHandle.SetPositionAndRotation(_tray.TransformPoint(new Vector3(TrayWidth * 0.5f, 0.006f, -0.03f)), _tray.rotation);
         _trayHandleToTray = _trayHandle.InverseTransformPoint(_tray.position);
     }

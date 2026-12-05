@@ -76,6 +76,27 @@ public class LockedBody
         return result;
     }
 
+    /// <summary>
+    /// Index of the piece whose centre is nearest to a point in the body's space, or -1 when the body has no
+    /// pieces. The ray hit can't say which piece it landed on (a body's grab boxes are cell-sized), so the
+    /// unlock preview uses this to pick the likeliest one before the player commits to it.
+    /// </summary>
+    public static int NearestPiece(List<Piece> pieces, Vector3 localPoint)
+    {
+        int nearest = -1;
+        float best = float.MaxValue;
+        for (int i = 0; i < pieces.Count; i++)
+        {
+            float distance = (pieces[i].position - localPoint).sqrMagnitude;
+            if (distance < best)
+            {
+                best = distance;
+                nearest = i;
+            }
+        }
+        return nearest;
+    }
+
     // ---------- Building ----------
 
     struct Link

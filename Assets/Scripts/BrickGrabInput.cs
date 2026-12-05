@@ -18,10 +18,12 @@ public static class BrickGrabInput
     static void Initialize()
     {
         EnableTriggerGrab();
+        EnableRayGrip();
         DisableComfortTunneling();
         UnityEngine.SceneManagement.SceneManager.sceneLoaded += (scene, mode) =>
         {
             EnableTriggerGrab();
+            EnableRayGrip();
             DisableComfortTunneling();
         };
     }
@@ -55,6 +57,18 @@ public static class BrickGrabInput
                 if ((selector.ControllerButtonUsage & ControllerButtonUsage.GripButton) != 0)
                     selector.ControllerButtonUsage |= ControllerButtonUsage.TriggerButton;
             }
+        }
+    }
+
+    // Menus and parts-picker rays normally select on the trigger only. Let grip select too, so a
+    // ray grip can take a whole stack from the parts bin.
+    static void EnableRayGrip()
+    {
+        foreach (RayInteractor interactor in
+                 Object.FindObjectsByType<RayInteractor>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+        {
+            foreach (ControllerSelector selector in interactor.GetComponentsInChildren<ControllerSelector>(true))
+                selector.ControllerButtonUsage |= ControllerButtonUsage.GripButton;
         }
     }
 
